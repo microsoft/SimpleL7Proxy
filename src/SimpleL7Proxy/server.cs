@@ -23,6 +23,7 @@ using SimpleL7Proxy.Async.ServiceBus;
 using SimpleL7Proxy.Rules;
 
 using Shared.HealthProbe;
+using Shared.Auth;
 
 
 namespace SimpleL7Proxy;
@@ -507,6 +508,9 @@ public class Server : BackgroundService, IConfigChangeSubscriber
                                 rd.Debug = rd.Headers["S7PDEBUG"] != null && string.Equals(rd.Headers["S7PDEBUG"], "true", StringComparison.OrdinalIgnoreCase);
                                 string? authAppID = rd.Headers[_options.ValidateAuthAppIDHeader];
                                 var authValidator = _authValidator;
+                                var routing = _backends.RoutingSnapshot;
+                                var requireBinding = _options.RequireRouteCallerBinding;
+                                var protectedRouting = requireBinding || routing.HasCallerBindings;
 
                                 if (authValidator.Enabled && (authValidator.ValidateAuthViaKey || authValidator.ValidateAuthViaOauthHeader))
                                 {
@@ -528,7 +532,7 @@ public class Server : BackgroundService, IConfigChangeSubscriber
                                     else if (isBearer && authMode is IncomingAuthModeEnum.Mixed or IncomingAuthModeEnum.OAuth2)
                                     {
                                         var token = incomingKey["Bearer ".Length..].Trim();
-                                        (isValid, message, authAppID) = await ValidateBearerTokenAsync(token, message, authValidator);
+                                        (isValid, message, authAppID) = await ValidateBearerTokenAsync(token, message, authValidator, rd, _logger);
                                     }
                                     else if (authMode is IncomingAuthModeEnum.Mixed or IncomingAuthModeEnum.Key)
                                     {
@@ -542,6 +546,10 @@ public class Server : BackgroundService, IConfigChangeSubscriber
 
                                     if (!isValid)
                                     {
+                                        // Preserve the legacy auth response for unbound destinations.
+                                        // A binding, however, requires an authenticated bearer (401).
+                                        if (protectedRouting)
+                                            routing.ResolveAuthorizedHosts(rd, requireBinding, out _, out _);
                                         throw new ProxyErrorException(
                                             ProxyErrorException.ErrorType.DisallowedKey,
                                             HttpStatusCode.Forbidden,
@@ -549,6 +557,9 @@ public class Server : BackgroundService, IConfigChangeSubscriber
                                         );
                                     }
                                 }
+
+                                if (protectedRouting)
+                                    routing.ResolveAuthorizedHosts(rd, requireBinding, out _, out _);
 
                                 if (_options.ValidateAuthAppID)
                                 {
@@ -560,12 +571,12 @@ public class Server : BackgroundService, IConfigChangeSubscriber
                                     else
                                     {
                                         if (rd.Debug)
-                                            _logger.LogInformation("AuthAppID {AuthAppID} is invalid.", rd.Headers[_options.ValidateAuthAppIDHeader]);
+                                            _logger.LogInformation("AuthAppID is invalid.");
 
                                         throw new ProxyErrorException(
                                             ProxyErrorException.ErrorType.DisallowedAppID,
                                             HttpStatusCode.Forbidden,
-                                            "Invalid AuthAppID: " + rd.Headers[_options.ValidateAuthAppIDHeader]
+                                            "Invalid AuthAppID"
                                         );
                                     }
                                 }
@@ -961,12 +972,15 @@ public class Server : BackgroundService, IConfigChangeSubscriber
         return (false, message);
     }
 
-    private async Task<(bool isValid, string message, string appid)> ValidateBearerTokenAsync(
+    internal static async Task<(bool isValid, string message, string appid)> ValidateBearerTokenAsync(
         string token,
         string message,
-        IncomingAuthValidator authValidator)
+        IncomingAuthValidator authValidator,
+        RequestData request,
+        ILogger logger)
     {
         var appid = string.Empty;
+        request.ValidatedCallerAppId = null;
 
         if (string.IsNullOrWhiteSpace(token))
         {
@@ -1011,12 +1025,16 @@ public class Server : BackgroundService, IConfigChangeSubscriber
                 }
             }
 
+            request.ValidatedCallerAppId = appid.Length == 36 && Guid.TryParseExact(appid, "D", out var caller)
+                ? caller : Guid.Empty;
+            if (request.ValidatedCallerAppId != Guid.Empty)
+                request.EventData["ValidatedCallerAppId"] = request.ValidatedCallerAppId.Value.ToString("D");
             return (true, message, appid);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, $"An error occurred while validating the token: {ex.Message}");
-            return (false, "An error occurred while validating the token: " + ex.Message, appid);
+            logger.LogError("Bearer token validation failed ({ErrorType}).", ex.GetType().Name);
+            return (false, "Bearer token validation failed.", appid);
         }
     }
 

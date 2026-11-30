@@ -199,8 +199,10 @@ public class TimeToFirstByteIteratorTests : IRegressionTestMetadata
         public StubEndpointMonitorService(List<BaseHostHealth> hosts)
         {
             _hosts = hosts;
+            RoutingSnapshot = HostCollectionSnapshot.BuildFromHosts(hosts, 1);
         }
 
+        public HostCollectionSnapshot RoutingSnapshot { get; }
         public List<BaseHostHealth> GetHosts() => _hosts;
         public List<BaseHostHealth> GetActiveHosts() => _hosts;
         public int ActiveHostCount() => _hosts.Count;

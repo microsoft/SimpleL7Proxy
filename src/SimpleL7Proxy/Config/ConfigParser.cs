@@ -326,6 +326,13 @@ public static class ConfigParser
         }
 
         opts.AcceptableStatusCodes = ReadEnvironmentVariableOrDefault(incoming, "AcceptableStatusCodes", defaults.AcceptableStatusCodes);
+        if (incoming.TryGetValue(nameof(ProxyConfig.RequireRouteCallerBinding), out var requireBinding) &&
+            requireBinding != ConfigMetadata.DefaultPlaceholder)
+        {
+            if (!bool.TryParse(requireBinding, out var required))
+                throw new FormatException("RequireRouteCallerBinding must be true or false.");
+            opts.RequireRouteCallerBinding = required;
+        }
         opts.IterationMode = ReadEnvironmentVariableOrDefault(incoming, "IterationMode", defaults.IterationMode);
 
         // Seed from ProxyConfig defaults, then let incoming "PriorityWorkers" override if present.
@@ -1008,11 +1015,19 @@ public static class ConfigParser
     /// </summary>
     public static void ConfigureHttpClient(ProxyConfig backendOptions)
     {
+        backendOptions.Client = CreateHttpClient(backendOptions, protectedRouting: false);
+        backendOptions.CallerBoundClient = CreateHttpClient(backendOptions, protectedRouting: true);
+    }
+
+    private static HttpClient CreateHttpClient(ProxyConfig backendOptions, bool protectedRouting)
+    {
         var safeKeepAliveInitialDelaySecs = Math.Max(1, backendOptions.KeepAliveInitialDelaySecs);
         var safeKeepAlivePingIntervalSecs = Math.Max(1, backendOptions.KeepAlivePingIntervalSecs);
 
         var retryCount = Math.Max(1, backendOptions.KeepAliveIdleTimeoutSecs / safeKeepAlivePingIntervalSecs);
         var handler = CreateSocketsHandler(safeKeepAliveInitialDelaySecs, safeKeepAlivePingIntervalSecs, retryCount);
+        handler.AllowAutoRedirect = !protectedRouting;
+        handler.UseCookies = !protectedRouting;
 
         if (backendOptions.EnableMultipleHttp2Connections)
         {
@@ -1021,12 +1036,12 @@ public static class ConfigParser
             handler.PooledConnectionIdleTimeout = TimeSpan.FromSeconds(backendOptions.MultiConnIdleTimeoutSecs);
             handler.MaxConnectionsPerServer = backendOptions.MultiConnMaxConns;
             handler.ResponseDrainTimeout = TimeSpan.FromSeconds(backendOptions.KeepAliveIdleTimeoutSecs);
-            Console.WriteLine("Multiple HTTP/2 connections enabled.");
+            if (!protectedRouting) Console.WriteLine("Multiple HTTP/2 connections enabled.");
         }
         else
         {
             handler.EnableMultipleHttp2Connections = false;
-            Console.WriteLine("Multiple HTTP/2 connections disabled.");
+            if (!protectedRouting) Console.WriteLine("Multiple HTTP/2 connections disabled.");
         }
 
         // Configure SSL handling
@@ -1036,16 +1051,15 @@ public static class ConfigParser
             {
                 RemoteCertificateValidationCallback = (sender, cert, chain, errors) => true
             };
-            Console.WriteLine("Ignoring SSL certificate validation errors.");
+            if (!protectedRouting) Console.WriteLine("Ignoring SSL certificate validation errors.");
         }
 
-        HttpClient client = new HttpClient(handler)
+        return new HttpClient(handler)
         {
             // set timeout to large to disable it at HttpClient level. Will use token cancellation for timeout instead.
             Timeout = Timeout.InfiniteTimeSpan
         };
 
-        backendOptions.Client = client;
     }
 
     private static SocketsHttpHandler CreateSocketsHandler(int initialDelaySecs, int intervalSecs, int linuxRetryCount)

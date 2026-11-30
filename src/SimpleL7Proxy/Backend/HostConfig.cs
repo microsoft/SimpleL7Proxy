@@ -27,6 +27,7 @@ namespace SimpleL7Proxy.Backend
     private ICircuitBreaker? _circuitBreaker;
     public Guid Guid { get; } = Guid.NewGuid();
     public string ConfigKey { get; }
+    public System.Collections.Frozen.FrozenSet<Guid>? Callers => ParsedConfig.Callers;
     private ParsedConfig ParsedConfig { get; set; }
     public string Audience => ParsedConfig.Audience;
     public string AuthProvider => ParsedConfig.AuthProvider;
@@ -87,6 +88,8 @@ namespace SimpleL7Proxy.Backend
         sb.Append(ApiKeyHeader ?? string.Empty).Append('|');
         sb.Append(UsesRetryAfter).Append('|');
         sb.Append(Via);
+        if (Callers is not null)
+          sb.Append("|callers=").AppendJoin('|', Callers.Order());
 
         Span<byte> hashBytes = stackalloc byte[SHA256.HashSizeInBytes];
         SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()), hashBytes);
@@ -301,6 +304,8 @@ namespace SimpleL7Proxy.Backend
 
           var key = part[..splitIndex].Trim();
           var value = part[(splitIndex + 1)..].Trim();
+          if (key.Equals("callers", StringComparison.OrdinalIgnoreCase) && configDict.ContainsKey(key))
+            throw new UriFormatException("Duplicate callers setting.");
           configDict[key] = value;
         }
 
@@ -308,6 +313,9 @@ namespace SimpleL7Proxy.Backend
         {
           switch (kvp.Key.ToLowerInvariant())
           {
+            case "callers":
+              result.Callers = PathRouteDefinition.ParseCallers(kvp.Value);
+              break;
             case "acceptablepriorities":
               if (kvp.Value == "*")
               {
@@ -465,8 +473,16 @@ namespace SimpleL7Proxy.Backend
     /// <summary>
     /// Builds the destination URL for a request to this backend host.
     /// </summary>
-    public string BuildDestinationUrl(string requestPath)
+    public string BuildDestinationUrl(string requestPath, bool preserveEscapedQuery = false)
     {
+      if (preserveEscapedQuery)
+      {
+        var index = requestPath.IndexOf('?');
+        return new UriBuilder(Url) {
+          Path = index < 0 ? requestPath : requestPath[..index],
+          Query = index < 0 ? string.Empty : requestPath[index..]
+        }.Uri.AbsoluteUri;
+      }
       var urlWithPath = new UriBuilder(Url) { Path = requestPath }.Uri.AbsoluteUri;
       return WebUtility.UrlDecode(urlWithPath);
     }

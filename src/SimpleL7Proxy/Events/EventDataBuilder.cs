@@ -121,7 +121,9 @@ public class EventDataBuilder
         {
             foreach (var header in request.Headers.AllKeys)
             {
-                if (_options.LogAllRequestHeadersExcept == null || !_options.LogAllRequestHeadersExcept.Contains(header))
+                if (!string.Equals(header, "Authorization", StringComparison.OrdinalIgnoreCase) &&
+                    request.Headers[header]?.TrimStart().StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) != true &&
+                    (_options.LogAllRequestHeadersExcept == null || !_options.LogAllRequestHeadersExcept.Contains(header)))
                 {
                     eventData["Request-" + header] = request.Headers[header] ?? "N/A";
                 }

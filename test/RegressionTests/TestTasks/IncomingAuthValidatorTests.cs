@@ -1,7 +1,13 @@
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
+using Microsoft.Extensions.Logging.Abstractions;
 using Shared.Auth;
+using SimpleL7Proxy.Backend;
+using SimpleL7Proxy.Config;
+using SimpleL7Proxy.Proxy;
+using System.Net;
 using System.Security.Cryptography;
+using Tests.Helpers;
 
 namespace SimpleL7Proxy.Test;
 
@@ -10,6 +16,8 @@ public sealed class IncomingAuthValidatorTests : IRegressionTestMetadata
 {
     private const string Audience = "api://simple-l7-proxy";
     private const string Issuer = "https://login.microsoftonline.com/11111111-1111-1111-1111-111111111111/v2.0";
+    private const string AppA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    private const string AppB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
     public IReadOnlyDictionary<string, RegressionFeature> RegressionFeatures { get; } =
         new Dictionary<string, RegressionFeature>
@@ -88,6 +96,234 @@ public sealed class IncomingAuthValidatorTests : IRegressionTestMetadata
         Assert.IsFalse(unsignedResult.IsValid);
     }
 
+    [DataTestMethod]
+    [DataRow("appid")]
+    [DataRow("azp")]
+    public async Task SignedCallerIsBoundToSelectedRouteAndNotCatchAll(string claim)
+    {
+        var validator = CreateOAuthValidator();
+        using var rsa = RSA.Create(2048);
+        var key = new RsaSecurityKey(rsa);
+        validator.validationParameters.ConfigurationManager = null;
+        validator.validationParameters.IssuerSigningKey = key;
+        var handler = new JsonWebTokenHandler();
+        var token = CreateToken(handler, new SigningCredentials(key, SecurityAlgorithms.RsaSha256),
+            new() { [claim] = AppA.ToUpperInvariant() });
+        var snapshot = BuildRouting(AppA, AppB);
+        using var request = new RequestData { MID = "server-generated", Path = "/a/v1/responses?key=a%2Fb%26c" };
+        request.Headers["X-MS-CLIENT-PRINCIPAL-ID"] = AppB;
+        request.Headers["x-S7P-ID"] = "client-supplied";
+        var auth = await Server.ValidateBearerTokenAsync(token, "", validator, request, NullLogger.Instance);
+        Assert.IsTrue(auth.isValid);
+        var hosts = snapshot.ResolveAuthorizedHosts(request, true, out var route, out var path);
+        Assert.AreEqual("Path_a", route?.Route.Name);
+        Assert.AreEqual("Host_member", hosts.Single().Config.ConfigKey);
+        Assert.AreEqual("https://gateway.example/a/v1/responses?key=a%2Fb%26c",
+            hosts.Single().Config.BuildDestinationUrl(path, true));
+        Assert.AreEqual(AppA, request.EventData["ValidatedCallerAppId"]);
+        Assert.AreEqual("server-generated", request.EventData["x-S7P-ID"]);
+        foreach (var target in new[] { "/A/V1", "/a/v1/", "/a/v1/?q=.." })
+        {
+            request.Path = target;
+            Assert.AreEqual(1, snapshot.ResolveAuthorizedHosts(request, true, out _, out _).Count);
+        }
+        foreach (var target in new[] { "/b/v1", "/openai", "/a/v11", "/" })
+        {
+            request.Path = target;
+            AssertDenied(snapshot, request, HttpStatusCode.Forbidden);
+        }
+        Assert.AreEqual("Host1", request.EventData["MatchedRoute"]);
+
+        request.Path = "/a/v1";
+        foreach (var invalid in new[] { "", "not-a-token", CreateToken(handler, null, new() { [claim] = AppA }) })
+        {
+            request.Headers["X-MS-CLIENT-PRINCIPAL-ID"] = AppA;
+            Assert.IsFalse((await Server.ValidateBearerTokenAsync(invalid, "", validator, request, NullLogger.Instance)).isValid);
+            Assert.IsNull(request.ValidatedCallerAppId);
+            AssertDenied(snapshot, request, HttpStatusCode.Unauthorized);
+        }
+    }
+
+    [DataTestMethod]
+    [DataRow("//a/v1")]
+    [DataRow("/a/v1//responses")]
+    [DataRow("/a/v1/%2fopenai")]
+    [DataRow("/a/v1/%252Fopenai")]
+    [DataRow("/a/v1/../b/v1")]
+    [DataRow("/a/v1/%2e%2E")]
+    [DataRow("/a/v1\\responses")]
+    public void AmbiguousPathsAreNeverRouted(string path)
+    {
+        using var request = new RequestData { Path = path, ValidatedCallerAppId = Guid.Parse(AppA) };
+        AssertDenied(BuildRouting(AppA, AppB), request, HttpStatusCode.BadRequest);
+    }
+
+    [TestMethod]
+    public async Task ThreeSignedCallersCanReachOnlyTheirOwnPrefix()
+    {
+        var routes = new[] {
+            (Name: "one", Caller: AppA),
+            (Name: "two", Caller: AppB),
+            (Name: "three", Caller: "cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+        };
+        var snapshot = HostCollectionSnapshot.Build([
+            new HostConfig("host=https://gateway.example;mode=direct;stripprefix=false", configKey: "Host_member"),
+            new HostConfig("host=https://gateway.example;mode=direct;callers=dddddddd-dddd-4ddd-8ddd-dddddddddddd", configKey: "Host1")
+        ], routes.Select(route => new PathRouteDefinition("Path_" + route.Name, $"/{route.Name}/v1",
+            ["Host_member"], false, callers: route.Caller)), NullLogger.Instance);
+        var validator = CreateOAuthValidator();
+        using var rsa = RSA.Create(2048);
+        var key = new RsaSecurityKey(rsa);
+        validator.validationParameters.ConfigurationManager = null;
+        validator.validationParameters.IssuerSigningKey = key;
+        foreach (var caller in routes)
+        {
+            var token = CreateToken(new(), new SigningCredentials(key, SecurityAlgorithms.RsaSha256),
+                new() { ["appid"] = caller.Caller });
+            using var request = new RequestData();
+            Assert.IsTrue((await Server.ValidateBearerTokenAsync(token, "", validator, request, NullLogger.Instance)).isValid);
+            foreach (var target in routes)
+            {
+                request.Path = $"/{target.Name}/v1/responses?opt=a%2Fb%26c";
+                if (target != caller)
+                {
+                    AssertDenied(snapshot, request, HttpStatusCode.Forbidden);
+                    continue;
+                }
+                var host = snapshot.ResolveAuthorizedHosts(request, true, out var match, out var path).Single();
+                Assert.AreEqual("Path_" + target.Name, match?.Route.Name);
+                Assert.AreEqual("https://gateway.example" + request.Path, host.Config.BuildDestinationUrl(path, true));
+            }
+            request.Path = "/openai/v1/responses";
+            AssertDenied(snapshot, request, HttpStatusCode.Forbidden);
+        }
+    }
+
+    [TestMethod]
+    public void IndirectRouteRequiresLogicalMemberAndGatewayPermission()
+    {
+        var snapshot = HostCollectionSnapshot.Build([
+            new HostConfig($"host=https://gateway.example;mode=apim;callers={AppA}", configKey: "Host_gateway"),
+            new HostConfig($"host=https://logical.example;mode=indirect;via=Host_gateway;callers={AppA}|{AppB}", configKey: "Host_logical"),
+            new HostConfig($"host=https://narrow.example;mode=indirect;via=Host_gateway;callers={AppB}", configKey: "Host_narrow")
+        ], [
+            new PathRouteDefinition("Path_one", "/one", ["Host_logical"], false, callers: AppA + "|" + AppB),
+            new PathRouteDefinition("Path_many", "/many", ["Host_logical", "Host_narrow"], false, callers: AppA + "|" + AppB)
+        ], NullLogger.Instance);
+        using var request = new RequestData { ValidatedCallerAppId = Guid.Parse(AppA), Path = "/one" };
+        Assert.AreEqual("Host_gateway", snapshot.ResolveAuthorizedHosts(request, true, out _, out _).Single().Config.ConfigKey);
+        request.Path = "/many";
+        AssertDenied(snapshot, request, HttpStatusCode.Forbidden);
+        request.Path = "/one";
+        request.ValidatedCallerAppId = Guid.Parse(AppB);
+        AssertDenied(snapshot, request, HttpStatusCode.Forbidden);
+    }
+
+    [TestMethod]
+    public void StrictModeDeniesUnboundHostAndNamedRouteButLegacyRemainsOpen()
+    {
+        var snapshot = BuildRouting(null, null);
+        Assert.IsFalse(snapshot.HasCallerBindings);
+        Assert.IsTrue(ConfigParser.ApplyEnv(new() { ["RequireRouteCallerBinding"] = "true" }, new()).RequireRouteCallerBinding);
+        Assert.ThrowsException<FormatException>(() =>
+            ConfigParser.ApplyEnv(new() { ["RequireRouteCallerBinding"] = "misspelled" }, new()));
+        using var request = new RequestData { ValidatedCallerAppId = Guid.Parse(AppA) };
+        foreach (var path in new[] { "/a/v1", "/openai", "/openai/v1/responses" })
+        {
+            request.Path = path;
+            Assert.AreEqual(1, snapshot.ResolveAuthorizedHosts(request, false, out _, out _).Count);
+            AssertDenied(snapshot, request, HttpStatusCode.Forbidden);
+        }
+        request.ValidatedCallerAppId = null;
+        var host = SimpleL7Proxy.Backend.Iterators.IteratorFactory.ResolveHosts(snapshot,
+            request.Path, Constants.AnyPriority, out var forwardedPath).Single();
+        Assert.AreEqual("Host1", host.Config.ConfigKey);
+        Assert.AreEqual("https://gateway.example/openai/v1/responses", host.Config.BuildDestinationUrl(forwardedPath));
+    }
+
+    [TestMethod]
+    public async Task ReloadPublishesCallerAndDestinationTogetherAndRejectsBadBindings()
+    {
+        TestHostFactory.EnsureInitialized();
+        var manager = new HostCollectionManager(NullLogger<HostCollectionManager>.Instance);
+        var settings = new Dictionary<string, string> {
+            ["Host1"] = $"host=https://catchall.example;mode=direct;callers={AppB}",
+            ["Host_member"] = "host=https://old.example;mode=direct",
+            ["Path_a"] = $"prefix=/a/v1;hosts=Host_member;callers={AppA}"
+        };
+        void Reload() => ConfigFactory.RegisterBackends(new(), appConfigSettings: settings, hostCollection: manager);
+        Reload();
+        var old = manager.Current;
+        using var request = new RequestData { Path = "/a/v1", ValidatedCallerAppId = Guid.Parse(AppA) };
+        settings["Host_member"] = "host=https://new.example;mode=direct";
+        settings["Path_a"] = $"prefix=/a/v1;hosts=Host_member;callers={AppB}";
+        Reload();
+        var updated = manager.Current;
+        Assert.AreEqual("https://old.example", old.ResolveAuthorizedHosts(request, true, out _, out _).Single().Host);
+        AssertDenied(updated, request, HttpStatusCode.Forbidden);
+        request.ValidatedCallerAppId = Guid.Parse(AppB);
+        Assert.AreEqual("https://new.example", updated.ResolveAuthorizedHosts(request, true, out _, out _).Single().Host);
+
+        settings["Path_a"] = $"prefix=/a/v1;hosts=Host_member;callers={AppA}";
+        Reload();
+        AssertDenied(manager.Current, request, HttpStatusCode.Forbidden);
+        updated = manager.Current;
+        settings["Host1"] = $"host=https://catchall.example;mode=direct;callers={AppA}";
+        Reload();
+        Assert.AreNotSame(updated, manager.Current);
+        request.Path = "/openai";
+        AssertDenied(manager.Current, request, HttpStatusCode.Forbidden);
+        var good = manager.Current;
+        foreach (var key in new[] { "Path_a", "Host1" })
+        {
+            var original = settings[key];
+            var prefix = original[..original.LastIndexOf("callers=", StringComparison.Ordinal)];
+            foreach (var invalid in new[] { "", "*", AppB + "|", AppA.Replace("-", ""), AppA + ";callers=" + AppB })
+            {
+                settings[key] = prefix + "callers=" + invalid;
+                Reload();
+                Assert.AreSame(good, manager.Current);
+            }
+            settings[key] = original;
+        }
+        await ConfigFactory.ApplyRefreshV2(new(), new(), new(), null, manager, NullLogger.Instance, default);
+        Assert.IsNull(manager.Current.MatchRoute("/a/v1"));
+    }
+
+    [TestMethod]
+    public void FallbackOnlyIncludesAuthorizedPeersAndCannotEscapeToCatchAll()
+    {
+        var snapshot = HostCollectionSnapshot.Build([
+            new HostConfig($"host=https://root.example;mode=direct;callers={AppB}", configKey: "Host1"),
+            new HostConfig($"host=https://one.example;mode=direct;path=/a/*;callers={AppA}", configKey: "Host2"),
+            new HostConfig($"host=https://two.example;mode=direct;path=/a/*;callers={AppB}|{AppA}", configKey: "Host3"),
+            new HostConfig($"host=https://only-a.example;mode=direct;path=/a/private;callers={AppA}", configKey: "Host4")
+        ], NullLogger.Instance);
+        using var request = new RequestData { Path = "/a/v1", ValidatedCallerAppId = Guid.Parse(AppA) };
+        Assert.AreEqual(2, snapshot.ResolveAuthorizedHosts(request, true, out _, out _).Count);
+        request.ValidatedCallerAppId = Guid.Parse(AppB);
+        Assert.AreEqual("Host3", snapshot.ResolveAuthorizedHosts(request, true, out _, out _).Single().Config.ConfigKey);
+        request.Path = "/a/private/responses";
+        snapshot.Configs[3].SpinDown();
+        AssertDenied(snapshot, request, HttpStatusCode.Forbidden);
+    }
+
+    private static HostCollectionSnapshot BuildRouting(string? routeCallers, string? catchAllCallers) =>
+        HostCollectionSnapshot.Build([
+            new HostConfig("host=https://gateway.example;mode=direct" + (catchAllCallers == null ? "" : ";callers=" + catchAllCallers), configKey: "Host1"),
+            new HostConfig("host=https://gateway.example;mode=direct;stripprefix=false", configKey: "Host_member")
+        ], [
+            new PathRouteDefinition("Path_a", "/a/v1", ["Host_member"], false, callers: routeCallers),
+            new PathRouteDefinition("Path_b", "/b/v1", ["Host_member"], false, callers: catchAllCallers)
+        ], NullLogger.Instance);
+
+    private static void AssertDenied(HostCollectionSnapshot snapshot, RequestData request, HttpStatusCode status)
+    {
+        var error = Assert.ThrowsException<ProxyErrorException>(() =>
+            snapshot.ResolveAuthorizedHosts(request, true, out _, out _));
+        Assert.AreEqual(status, error.StatusCode);
+    }
+
     private static IncomingAuthValidator CreateOAuthValidator()
     {
         var validator = new IncomingAuthValidator();
@@ -95,11 +331,12 @@ public sealed class IncomingAuthValidatorTests : IRegressionTestMetadata
         return validator;
     }
 
-    private static string CreateToken(JsonWebTokenHandler handler, SigningCredentials? signingCredentials)
+    private static string CreateToken(JsonWebTokenHandler handler, SigningCredentials? signingCredentials, Dictionary<string, object>? claims = null)
     {
         return handler.CreateToken(new SecurityTokenDescriptor
         {
             Audience = Audience,
+            Claims = claims,
             Expires = DateTime.UtcNow.AddMinutes(5),
             Issuer = Issuer,
             SigningCredentials = signingCredentials

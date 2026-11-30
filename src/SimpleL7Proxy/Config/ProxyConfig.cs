@@ -91,6 +91,8 @@ public class ProxyConfig
     public string ValidateAuthAppIDUrl { get; set; } = ""; // e.g. "file:authappids.json" or "http://configservice/authappids"
     [ConfigOption("Profiles:Auth:ValidateAppIDEnabled")]
     public bool ValidateAuthAppID { get; set; } = false;
+    [ConfigOption("Profiles:Auth:RequireRouteCallerBinding", Mode = ConfigMode.Cold)]
+    public bool RequireRouteCallerBinding { get; set; }
     [ConfigOption("Profiles:Auth:ValidateAppIDHeader")]
     public string ValidateAuthAppIDHeader { get; set; } = "X-MS-CLIENT-PRINCIPAL-ID";
     [ConfigOption("Profiles:Auth:ValidateFieldName")]
@@ -360,6 +362,7 @@ public class ProxyConfig
 
     // ── Runtime-derived (no attribute) ──
     public HttpClient? Client { get; set; }
+    internal HttpClient? CallerBoundClient { get; set; }
     public bool HealthProbeSidecarEnabled { get; set; } = false;
     public string HealthProbeSidecarUrl { get; set; } = "http://localhost/9000";
     public List<HostConfig> Hosts { get; set; } = [];

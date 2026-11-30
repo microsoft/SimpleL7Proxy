@@ -1,4 +1,7 @@
+using System.Collections.Frozen;
+using System.Collections.Specialized;
 using System.Net;
+using SimpleL7Proxy.Config;
 using SimpleL7Proxy.Events;
 using SimpleL7Proxy.Proxy;
 
@@ -23,6 +26,34 @@ public sealed class ProxyResponseHandlingTests : IRegressionTestMetadata
                 "Response header filtering",
                 "Prevents configured backend response and content headers from reaching synchronous or asynchronous clients.")
         };
+
+    [TestMethod]
+    public void ConfiguredGatewayHeadersAreStrippedInBothDirections()
+    {
+        var options = ConfigParser.ApplyEnv(new() {
+            ["StripRequestHeaders"] = "ocp-apim-subscription-key,S7PREQUEUE",
+            ["StripResponseHeaders"] = "S7PREQUEUE",
+            ["AcceptableStatusCodes"] = "200,529"
+        }, new());
+        var incoming = new NameValueCollection {
+            ["Ocp-Apim-Subscription-Key"] = "test-key",
+            ["s7pRequeue"] = "true",
+            ["X-Keep"] = "yes"
+        };
+        using var forwarded = new HttpRequestMessage();
+        ProxyHelperUtils.CopyHeaders(incoming, forwarded, true, options.StripRequestHeaders.ToFrozenSet(StringComparer.OrdinalIgnoreCase));
+        Assert.IsFalse(forwarded.Headers.Contains("ocp-apim-subscription-key"));
+        Assert.IsFalse(forwarded.Headers.Contains("S7PREQUEUE"));
+        Assert.AreEqual("yes", forwarded.Headers.GetValues("X-Keep").Single());
+        using var response = new HttpResponseMessage((HttpStatusCode)529);
+        response.Headers.TryAddWithoutValidation("s7pRequeue", "true");
+        response.Headers.TryAddWithoutValidation("X-Keep", "yes");
+        var received = new ProxyData();
+        ProxyHelperUtils.CopyResponseHeaders(response, received, options.StripResponseHeaders.ToFrozenSet(StringComparer.OrdinalIgnoreCase));
+        Assert.IsNull(received.Headers["S7PREQUEUE"]);
+        Assert.AreEqual("yes", received.Headers["X-Keep"]);
+        CollectionAssert.Contains(options.AcceptableStatusCodes, (int)response.StatusCode);
+    }
 
     [TestMethod]
     [RegressionTestCase(
@@ -62,6 +93,7 @@ public sealed class ProxyResponseHandlingTests : IRegressionTestMetadata
         "Only opted-in 429 responses are requeued",
         "A response must be HTTP 429 with S7PREQUEUE=true before the proxy schedules another queue attempt.")]
     [DataRow(200, "true", false, 0, "Pass through")]
+    [DataRow(529, "true", false, 0, "Pass through")]
     [DataRow(429, null, false, 0, "Pass through")]
     [DataRow(429, "false", false, 0, "Process 429")]
     [DataRow(429, "TRUE", true, 1000, "Process 429")]

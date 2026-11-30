@@ -127,6 +127,7 @@ public class EndpointMonitorService : BackgroundService, IEndpointMonitorService
   public int ActiveHostCount() => _activeHosts.Count;
   public int EnabledHostCount() => _backendHosts.Count;
   public List<BaseHostHealth> GetHosts() => _backendHosts;
+  public HostCollectionSnapshot RoutingSnapshot => _backendHostCollection.Current;
 
   public List<BaseHostHealth> GetSpecificPathHosts()
   {

@@ -563,7 +563,8 @@ public partial class ProxyRequestHandler
                     // Handle proxy error
                     eventData.Status = e.StatusCode;
                     eventData["Error"] = "Proxy Exception";
-                    eventData.Type = EventType.Exception;
+                    eventData.Type = e.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
+                        ? EventType.Authentication : EventType.Exception;
                     eventData.Exception = e;
 
                     if (lcontext == null)

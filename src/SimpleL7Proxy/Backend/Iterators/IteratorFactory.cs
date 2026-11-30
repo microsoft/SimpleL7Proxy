@@ -33,7 +33,7 @@ public static class IteratorFactory
         out string modifiedPath)
     {
         var hosts = ResolveHosts(
-            backendService,
+            backendService.RoutingSnapshot,
             requestPath,
             requestPriority,
             out modifiedPath);
@@ -48,13 +48,13 @@ public static class IteratorFactory
     }
 
     internal static (List<BaseHostHealth> Hosts, string ModifiedPath) CreateSharedHostSnapshot(
-        IEndpointMonitorService backendService,
+        HostCollectionSnapshot snapshot,
         string loadBalanceMode,
         string requestPath,
         int requestPriority)
     {
         var hosts = ResolveHosts(
-            backendService,
+            snapshot,
             requestPath,
             requestPriority,
             out var modifiedPath);
@@ -69,13 +69,14 @@ public static class IteratorFactory
     /// Specific-path hosts win over catch-all. Does not apply priority-group ordering.
     /// </summary>
     internal static List<BaseHostHealth> ResolveHosts(
-        IEndpointMonitorService backendService,
+        HostCollectionSnapshot snapshot,
         string requestPath,
         int requestPriority,
-        out string modifiedPath)
+        out string modifiedPath,
+        bool protectedRouting = false)
     {
-        var specificHosts = backendService.GetSpecificPathHosts();
-        var catchAllHosts = backendService.GetCatchAllHosts();
+        var specificHosts = snapshot.SpecificPathHosts;
+        var catchAllHosts = snapshot.CatchAllHosts;
 
         if (specificHosts.Count == 0 && catchAllHosts.Count == 0)
         {
@@ -86,7 +87,8 @@ public static class IteratorFactory
         var (filteredHosts, path) = FilterHostsByPath(
             specificHosts,
             catchAllHosts,
-            requestPath);
+            requestPath,
+            protectedRouting);
         modifiedPath = path;
 
         if (requestPriority == Constants.AnyPriority)
@@ -106,21 +108,42 @@ public static class IteratorFactory
     private static (List<BaseHostHealth> Hosts, string ModifiedPath) FilterHostsByPath(
         List<BaseHostHealth> specificHosts,
         List<BaseHostHealth> catchAllHosts,
-        string requestPath)
+        string requestPath,
+        bool protectedRouting)
     {
         List<BaseHostHealth>? matchedHosts = null;
         string? strippedPath = null;
+        var longestPrefix = -1;
 
         for (var index = 0; index < specificHosts.Count; index++)
         {
             var host = specificHosts[index];
-            if (host.Config.IsSpinningDown)
+            if (!protectedRouting && host.Config.IsSpinningDown)
                 continue;
 
             var match = host.Config.SupportsPath(requestPath);
             if (!match.IsMatch)
                 continue;
 
+            if (protectedRouting)
+            {
+                // A less specific host must not take ownership because the intended host
+                // disallows this caller, is unhealthy, or is spinning down during reload.
+                var prefix = host.Config.PartialPath.Trim().AsSpan().TrimStart('/');
+                if (prefix.EndsWith("/*", StringComparison.Ordinal))
+                    prefix = prefix[..^2];
+                var path = requestPath.AsSpan(1);
+                if (path.Length > prefix.Length && path[prefix.Length] is not ('/' or '?'))
+                    continue;
+                if (prefix.Length < longestPrefix)
+                    continue;
+                if (prefix.Length > longestPrefix)
+                {
+                    matchedHosts?.Clear();
+                    strippedPath = null;
+                    longestPrefix = prefix.Length;
+                }
+            }
             matchedHosts ??= new List<BaseHostHealth>();
             strippedPath ??= match.StrippedPath;
             matchedHosts.Add(host);
