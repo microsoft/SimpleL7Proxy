@@ -103,7 +103,8 @@ public static class ConfigFactory
       CancellationToken ct)
   {
     var (changes, parsedValues, hostChanges) = DetectWarmChanges(liveOptions, warm, logger);
-    if (changes.Count == 0 && hostChanges.Count == 0)
+    var rebuildRoutes = hostChanges.Count > 0 || hostCollection?.Current.HasCallerBindings == true;
+    if (changes.Count == 0 && !rebuildRoutes)
       return;
 
     var fields = ConfigMetadata.GetFieldsByConfigName();
@@ -131,7 +132,7 @@ public static class ConfigFactory
     if (changedProps.Count > 0)
       ConfigParser.ApplyDerivedSettings(liveOptions, [.. changedProps]);
 
-    if (hostChanges.Count > 0)
+    if (rebuildRoutes)
     {
       // Console.WriteLine($"[WARM] {hostChanges.Count} host change(s) detected, re-registering backends"); // TODO: remove debug
       RegisterBackends(liveOptions, null, hostChanges, hostCollection);
@@ -217,7 +218,10 @@ public static class ConfigFactory
       });
     }
 
-    if (changeList.Count == 0 && hostChanges.Count == 0)
+    // The sentinel download is a complete warm snapshot. Removing its last protected
+    // route/host is a revocation too, even when there are no host keys left to parse.
+    var rebuildRoutes = hostChanges.Count > 0 || hostCollection?.Current.HasCallerBindings == true;
+    if (changeList.Count == 0 && !rebuildRoutes)
       return;
 
     // Recalculate derived settings for any changed properties.
@@ -225,7 +229,7 @@ public static class ConfigFactory
       ConfigParser.ApplyDerivedSettings(liveOptions, [.. changedProps]);
 
     // Re-register backends if host keys changed.
-    if (hostChanges.Count > 0)
+    if (rebuildRoutes)
       RegisterBackends(liveOptions, null, hostChanges, hostCollection);
 
     // Notify subscribers.
@@ -672,12 +676,16 @@ public static class ConfigFactory
       var splitIndex = part.IndexOf('=');
       if (splitIndex <= 0 || splitIndex >= part.Length - 1)
         throw new UriFormatException($"Invalid path route configuration part: {part}");
-      values[part[..splitIndex].Trim()] = part[(splitIndex + 1)..].Trim();
+      var key = part[..splitIndex].Trim();
+      if (key.Equals("callers", StringComparison.OrdinalIgnoreCase) && values.ContainsKey(key))
+        throw new UriFormatException("Duplicate callers setting.");
+      values[key] = part[(splitIndex + 1)..].Trim();
     }
 
     foreach (var key in values.Keys)
     {
       if (!key.Equals("prefix", StringComparison.OrdinalIgnoreCase) &&
+          !key.Equals("callers", StringComparison.OrdinalIgnoreCase) &&
           !key.Equals("hosts", StringComparison.OrdinalIgnoreCase) &&
           !key.Equals("stripprefix", StringComparison.OrdinalIgnoreCase) &&
           !key.Equals("strippathprefix", StringComparison.OrdinalIgnoreCase) &&
@@ -717,7 +725,8 @@ public static class ConfigFactory
     }
 
     var hostKeys = hostsValue.Split(':', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-    return new PathRouteDefinition(pathKey, prefix, hostKeys, stripPrefix, maxAttempts, iterationMode);
+    return new PathRouteDefinition(pathKey, prefix, hostKeys, stripPrefix, maxAttempts, iterationMode,
+        values.GetValueOrDefault("callers"));
   }
 
   private static IEnumerable<string> EnumerateConfigKeys(

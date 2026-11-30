@@ -140,6 +140,7 @@
 - After extracting a large declaration with `apply_patch`, inspect both source boundaries before proceeding; malformed context markers can be inserted literally even when the patch reports success.
 - This repository's WSL environment does not include `rg`; use `git grep` for tracked-file searches.
 - Build host and `Path_*` route changes as one candidate snapshot; validate every host, route, and `via` reference before activation so a rejected warm update retains the last known-good snapshot.
+- Caller-bound routing uses the validated bearer identity on RequestData, never a header or restored telemetry. Resolve candidates and bindings from one snapshot; do not cache caller-filtered pools in path-only shared iterators.
 - Preserve each file's existing EOL convention. Use editor-native `apply_patch` for content changes and never use shell commands to normalize or rewrite files.
 - Keep the repository's autocrlf setting during `git diff --check`. Disabling it on this Windows/WSL worktree can classify every CRLF line as trailing whitespace; use `-c core.whitespace=cr-at-eol` for a CRLF-aware check instead of rewriting file endings.
 - Normalize CRLF only in memory for content assertions. Verify configuration exports against expected keys and values, not a guessed minimum catalog size.

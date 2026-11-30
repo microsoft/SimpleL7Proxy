@@ -322,7 +322,7 @@ public class ProxyWorker : IConfigChangeSubscriber
 
         // Get a list of hosts that COULD potentially fullfill the request.  
         // If tokenomics are enabled, we'll filter by model later
-        var (iterator, iterationState, modifiedPath) = CreateHostIterator(request);
+        var (iterator, iterationState, modifiedPath, namedRoute, protectedRouting) = CreateHostIterator(request);
 
         // Use the host count from the already-created iterator 
         var matchingHostCount = iterator.HostCount;
@@ -431,6 +431,12 @@ public class ProxyWorker : IConfigChangeSubscriber
         BaseHostHealth? host;
         while (iterator.TryGet(iterationState, out host) && host != null)
         {
+            request.EventData["MatchedRoute"] = namedRoute?.Name ?? host.Config.ConfigKey;
+            if (protectedRouting && namedRoute == null)
+            {
+                var match = host.Config.SupportsPath(request.Path);
+                modifiedPath = match.IsMatch ? match.StrippedPath : request.Path;
+            }
             var requestPath = request.Path;
 
             if (_options.TokenomicsEnable) {
@@ -443,8 +449,11 @@ public class ProxyWorker : IConfigChangeSubscriber
                     continue;
                 }
 
-                // Update the modified path to reflect the supported host path
-                modifiedPath = requestPath;
+                if (protectedRouting && requestPath != request.Path && requestPath != modifiedPath)
+                    throw new ProxyErrorException(ProxyErrorException.ErrorType.DisallowedAppID, HttpStatusCode.Forbidden,
+                        "A model path override cannot replace a caller-authorized destination.");
+                if (!protectedRouting)
+                    modifiedPath = requestPath;
             }
 
             DateTime proxyStartDate = DateTime.UtcNow;
@@ -480,7 +489,6 @@ public class ProxyWorker : IConfigChangeSubscriber
                 // if (request.Context?.Request.Url != null)
                 //     requestAttempt.Uri = request.Context!.Request.Url!;
                 // else
-                requestAttempt.Uri = new Uri(modifiedPath);
                 requestState = "Calc ExpiresAt";
 
                 // Validate request hasn't expired
@@ -492,7 +500,8 @@ public class ProxyWorker : IConfigChangeSubscriber
                 request.Timeout = (int)(minDate - DateTime.UtcNow).TotalMilliseconds;
 
                 request.Headers.Set("Host", host.Hostname);
-                request.FullURL = host.Config.BuildDestinationUrl(modifiedPath);
+                request.FullURL = host.Config.BuildDestinationUrl(modifiedPath, preserveEscapedQuery: protectedRouting);
+                requestAttempt.Uri = new Uri(protectedRouting ? request.FullURL : modifiedPath);
 
                 if (request.runAsync &&
                     !request.AsyncTriggered &&
@@ -536,6 +545,8 @@ public class ProxyWorker : IConfigChangeSubscriber
                     proxyRequest.Headers.Add("x-LifetimePolicyCycleCounter", request.LifetimeAPIMPolicyCycleCounter.ToString());
                     proxyRequest.Headers.Add("x-LLMModel", request.EffectiveModel);
                     ProxyHelperUtils.CopyHeaders(request.Headers, proxyRequest, true, s_stripRequestHeaders);
+                    if (protectedRouting && !string.IsNullOrEmpty(_options.ValidateAuthAppIDHeader))
+                        proxyRequest.Headers.Remove(_options.ValidateAuthAppIDHeader);
 
                     // add S7PDEBUG back in if it was requested
                     if ( request.Debug)
@@ -606,7 +617,8 @@ public class ProxyWorker : IConfigChangeSubscriber
 
                             // DO NOT ADD A USING BLOCK HERE - we need to process the response outside of this block
 
-                            var proxyResponse = await _options.Client!.SendAsync(
+                            var client = protectedRouting ? _options.CallerBoundClient! : _options.Client!;
+                            var proxyResponse = await client.SendAsync(
                                 proxyRequest, HttpCompletionOption.ResponseHeadersRead, requestCts.Token).ConfigureAwait(false);
                             responseHeaders = proxyResponse.Headers;
                             responseDate = DateTime.UtcNow;
@@ -1169,16 +1181,25 @@ public class ProxyWorker : IConfigChangeSubscriber
     /// or per-request iterators based on configuration.
     /// </summary>
     /// <returns>The ready-to-use iterator, its per-request state, and the modified path for this request.</returns>
-    private (IHostIterator iterator, IterationState state, string modifiedPath) CreateHostIterator(RequestData request)
+    private (IHostIterator iterator, IterationState state, string modifiedPath, PathRoute? namedRoute, bool protectedRouting) CreateHostIterator(RequestData request)
     {
         string modifiedPath = "";
         IHostIterator iterator;
         int maxAttempts = _options.MaxAttempts;
         var iterationMode = request.IterationMode;
 
-        var routeMatch = _backends.MatchRoute(request.Path);
+        var snapshot = _backends.RoutingSnapshot;
+        var requireBinding = _options.RequireRouteCallerBinding;
+        var protectedRouting = requireBinding || snapshot.HasCallerBindings;
+        request.EventData["x-S7P-ID"] = request.MID;
+        PathRouteMatch? routeMatch;
+        List<BaseHostHealth>? authorized = null;
+        if (protectedRouting)
+            authorized = snapshot.ResolveAuthorizedHosts(request, requireBinding, out routeMatch, out modifiedPath);
+        else
+            routeMatch = snapshot.MatchRoute(request.Path);
         var usesPriorityRouting = routeMatch != null ||
-            _backends.GetHosts().Any(host =>
+            snapshot.Hosts.Any(host =>
                 host.Config.PriorityGroup != 1 || host.Config.AcceptablePriorities.Count > 0);
 
         // Latency/TTFB re-rank hosts per request using live health metrics — a shared iterator
@@ -1188,14 +1209,14 @@ public class ProxyWorker : IConfigChangeSubscriber
             _options.LoadBalanceMode is Constants.RoundRobin or Constants.Random;
 
         if (_options.UseSharedIterators && _wrkCntxt.SharedIteratorRegistry != null &&
-            !usesPriorityRouting && loadBalanceModeSupportsSharing)
+            !protectedRouting && !usesPriorityRouting && loadBalanceModeSupportsSharing)
         {
             // Use shared iterator - multiple requests to same path share the same iterator
             // The modifiedPath is stored on the iterator itself, so we don't need a second filtering call
             var sharedIterator = _wrkCntxt.SharedIteratorRegistry.GetOrCreate(
                 request.Path,
                 () => IteratorFactory.CreateSharedHostSnapshot(
-                    _backends,
+                    snapshot,
                     _options.LoadBalanceMode,
                     request.Path,
                     request.Priority));
@@ -1213,6 +1234,8 @@ public class ProxyWorker : IConfigChangeSubscriber
             // Named Path_* route matched — honor its configured host list and order directly,
             // regardless of LoadBalanceMode (the route's "hosts=" order is the explicit intent).
             var candidateHosts = routeMatch.Value.Route.GetCandidateHosts(request.Priority);
+            if (authorized != null)
+                candidateHosts.RemoveAll(host => !authorized.Contains(host));
             modifiedPath = routeMatch.Value.ModifiedPath;
 
             // A route-level maxattempts= overrides the global MaxAttempts option when set.
@@ -1240,19 +1263,17 @@ public class ProxyWorker : IConfigChangeSubscriber
         {
             // Use per-request iterator (original behavior). The ordering iterator no longer
             // cares about SinglePass vs MultiPass — NextHost owns that.
-            iterator = IteratorFactory.CreateSinglePassIterator(
-                _backends,
-                _options.LoadBalanceMode,
-                request.Path,
-                request.Priority,
-                out modifiedPath);
+            var candidates = authorized ?? IteratorFactory.ResolveHosts(snapshot, request.Path, request.Priority, out modifiedPath);
+            if (authorized != null && request.Priority != Constants.AnyPriority)
+                candidates.RemoveAll(host => !host.Config.AcceptsPriority(request.Priority));
+            iterator = new PerRequestHostIterator(candidates, _options.LoadBalanceMode);
         }
 
         // Seeded with LifetimeBackendAttempts so MaxAttempts is a true ceiling across
         // requeue cycles, not just the current one.
         var state = new IterationState(iterationMode, maxAttempts, logger: _logger, priorAttempts: request.LifetimeBackendAttempts);
 
-        return (iterator, state, modifiedPath);
+        return (iterator, state, modifiedPath, routeMatch?.Route, protectedRouting);
     }
 
     /// <summary>

@@ -1,6 +1,7 @@
 namespace SimpleL7Proxy.Backend;
 
 using SimpleL7Proxy.Backend.Iterators;
+using System.Collections.Frozen;
 
 /// <summary>
 /// Unresolved named path configuration loaded from a <c>Path_*</c> setting.
@@ -10,6 +11,7 @@ public sealed class PathRouteDefinition
   public string Name { get; }
   public string Prefix { get; }
   public IReadOnlyList<string> HostKeys { get; }
+  public FrozenSet<Guid>? Callers { get; }
   public bool StripPrefix { get; }
   /// <summary>Overrides the global iteration mode for this route when set.</summary>
   public IterationModeEnum? IterationMode { get; }
@@ -22,12 +24,14 @@ public sealed class PathRouteDefinition
       IEnumerable<string> hostKeys,
       bool stripPrefix,
       int? maxAttempts = null,
-      IterationModeEnum? iterationMode = null)
+      IterationModeEnum? iterationMode = null,
+      string? callers = null)
   {
     ArgumentException.ThrowIfNullOrWhiteSpace(name);
     ArgumentNullException.ThrowIfNull(hostKeys);
 
     Name = name.Trim();
+    Callers = callers is null ? null : ParseCallers(callers);
     Prefix = NormalizePrefix(prefix);
     HostKeys = hostKeys
         .Select(hostKey => hostKey.Trim())
@@ -50,7 +54,19 @@ public sealed class PathRouteDefinition
   }
 
   internal string Signature =>
-      $"{Name.ToUpperInvariant()}|{Prefix.ToUpperInvariant()}|{StripPrefix}|{IterationMode}|{MaxAttempts}|{string.Join(':', HostKeys.Select(key => key.ToUpperInvariant()))}";
+      $"{Name.ToUpperInvariant()}|{Prefix.ToUpperInvariant()}|{StripPrefix}|{IterationMode}|{MaxAttempts}|{string.Join(':', HostKeys.Select(key => key.ToUpperInvariant()))}|{string.Join('|', Callers?.Order() ?? Enumerable.Empty<Guid>())}";
+
+  internal static FrozenSet<Guid> ParseCallers(string value)
+  {
+    var callers = new HashSet<Guid>();
+    foreach (var part in value.Split('|', StringSplitOptions.TrimEntries))
+    {
+      if (part.Length != 36 || !Guid.TryParseExact(part, "D", out var caller) || caller == Guid.Empty)
+        throw new UriFormatException("callers requires non-empty, hyphenated application GUIDs separated by '|'.");
+      callers.Add(caller);
+    }
+    return callers.ToFrozenSet();
+  }
 
   private static string NormalizePrefix(string prefix)
   {
@@ -76,6 +92,7 @@ public sealed class PathRouteDefinition
 /// </summary>
 public sealed class PathRoute
 {
+  public FrozenSet<Guid>? Callers { get; }
   public string Name { get; }
   public string Prefix { get; }
   public bool StripPrefix { get; }
@@ -95,6 +112,7 @@ public sealed class PathRoute
       BaseHostHealth? gatewayHost)
   {
     Name = definition.Name;
+    Callers = definition.Callers;
     Prefix = definition.Prefix;
     StripPrefix = definition.StripPrefix;
     IterationMode = definition.IterationMode;

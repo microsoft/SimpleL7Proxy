@@ -5,6 +5,7 @@ namespace SimpleL7Proxy.Backend;
 /// </summary>
 public interface IEndpointMonitorService
 {
+  HostCollectionSnapshot RoutingSnapshot { get; }
   List<BaseHostHealth> GetHosts();
   List<BaseHostHealth> GetActiveHosts();
   int ActiveHostCount();

@@ -21,6 +21,7 @@ namespace SimpleL7Proxy.Backend
         public string AuthProvider;
         public string ApiKey;
         public string ApiKeyHeader;
+        public System.Collections.Frozen.FrozenSet<Guid>? Callers;
         public HostModeEnum Mode;
         public string Host;
         private string _hostname;

@@ -18,6 +18,8 @@ Configure backend hosts and optional named path routes using semicolon-separated
 | `host` | *(required)* | Backend base URL. Protocol defaults to `https://` if omitted. Trailing slashes are stripped. |
 | `probe` | `echo/resource?param1=sample` | Health probe path. Used only by `mode=apim`; ignored by `direct` and `indirect`. |
 | `path` | `/` | Path prefix used for routing. Requests matching this prefix are sent to this host. |
+| `callers` (host or named route) | Absent | `\|`-separated application client GUIDs, canonical hyphenated form, case-insensitive. Empty, malformed or duplicate `callers=` settings reject the candidate snapshot. |
+| `RequireRouteCallerBinding` (environment) | `false` | `Cold:Profiles:Auth:RequireRouteCallerBinding` in App Configuration; restart required. When true, an unbound named route or standalone host cannot forward requests. |
 | `acceptablePriorities` | `*` | Colon-separated numeric request priorities accepted by this host, for example `1:2`. `*` or omission accepts all priorities. |
 | `priorityGroup` | `1` | Positive integer failover group. Lower groups are exhausted before higher groups. `LoadBalanceMode` orders peers within one group. |
 | `via` | *(empty)* | Named `mode=apim` gateway host such as `Host_apim`. REQUIRED with `mode=indirect` and invalid with other modes. |
@@ -70,6 +72,38 @@ Host7="host=https://api.backend.com;ipaddress=10.0.1.5;probe=/health"
 ```
 
 ## Per-Host Auth Behavior
+
+### Isolating callers on a shared proxy
+
+**Bind each inbound path and the catch-all before adding an application to the global allowlist.** `callers` uses only `appid` (or `azp` if absent) from a successfully validated inbound bearer token. A key, identity header or proxy **outbound** managed identity is not proof of the caller. Keep the existing OAuth issuer, audience and global application allowlist configured.
+
+```bash
+RequireRouteCallerBinding=true
+Host1='host=https://gateway.example;path=/;callers=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+Host_app='host=https://gateway.example;mode=apim;stripprefix=false'
+Path_app='prefix=/app/v1;hosts=Host_app;stripprefix=false;callers=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+```
+
+In this example B can call `/app/v1/responses`, but gets **403** on `/openai` and other unmatched paths owned by Host1. A cannot call B's named route. Use distinct host keys even when they point to the same gateway: named-route members are excluded from standalone host matching. Add `usemi` and `audience` to each host if the gateway requires outbound managed identity.
+
+Routing selects the path **before** it checks the caller. Two named routes cannot share a prefix. Binding a caller does not rewrite a shared inbound path to a different API prefix on the same downstream gateway. Use distinct client-facing prefixes and `stripprefix=false` when the gateway expects those same paths.
+
+| Selection | Authorization |
+|---|---|
+| Named route | Longest matching prefix wins; only its listed hosts can be retried. A bound route may use unbound members. Any explicit member-host or `via` gateway binding also applies. For indirect routing the caller must satisfy every explicit logical member binding, since S7P cannot know which member APIM will choose. |
+| Standalone host | In a protected configuration, the most specific matching segment prefix owns the request. Only authorized hosts in that group can be attempted. Neither denial nor an unavailable host unlocks a shorter prefix or the catch-all. |
+| Unbound route or standalone Host1 | With the switch off, no binding means no additional caller restriction. **An unbound catch-all is not isolated** in that mode. With the switch on it denies, even for globally admitted callers. |
+| Reload / requeue | Each worker selection uses one host/route snapshot, including its retry candidates. Requeued requests select again. In-memory requeues retain the verified identity; a request restored from headers alone cannot use a caller-bound route. |
+
+> [!WARNING]
+> Protected destinations require a validated bearer (**401** if missing or invalid; **403** for a valid token without an allowed application ID). When any binding or strict mode is active, ambiguous path spellings (`//`, backslash, percent escapes or `.`/`..` segments) are rejected with **400**; case and a trailing slash are accepted. Query text is not used for matching. With no bindings and strict mode off, legacy routing and authentication are unchanged.
+
+> [!TIP]
+> Correlate `ValidatedCallerAppId`, `MatchedRoute` and the proxy-generated `x-S7P-ID` in request telemetry. These are event fields, not identity headers for APIM. Configure APIM to enforce its own operation/model rules; S7P route binding does not validate the request body.
+
+Protected routing does not follow backend HTTP redirects or reuse backend cookies between callers. Use Tokenomics pass-through paths: a model override that would replace the authorized destination path is denied.
+
+### Choosing backend credentials
 
 **Choose authentication per host so the proxy can meet each backend's requirements without callers supplying backend credentials.** Managed identity avoids storing an API key; API-key mode supports backends that require a shared secret. Auth is configured through the host connection string, not a global `UseOAuth` switch.
 

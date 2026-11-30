@@ -235,6 +235,8 @@ public class RequestData : IDisposable, IAsyncDisposable
     public string FullURL { get; set; }
     public string Method { get; set; }
     public string MID { get; set; } = "";
+    // Null means no validated bearer. Empty means the signed token has no usable application ID.
+    internal Guid? ValidatedCallerAppId { get; set; }
     public string ParentId { get; set; } = "";
     public string Path { get; set; }
     public bool Requeued { get; set; } = false;
@@ -338,6 +340,7 @@ public class RequestData : IDisposable, IAsyncDisposable
 
     public void Populate(string id, Guid guid, string mid, string path, string method, DateTime enqueueTime, Dictionary<string, string> headers)
     {
+        ValidatedCallerAppId = null;
         Path = path;
         Timestamp = enqueueTime;
         EnqueueTime = enqueueTime;

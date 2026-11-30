@@ -1,5 +1,8 @@
 ﻿using System.Collections.Frozen;
 using Microsoft.Extensions.Logging;
+using System.Net;
+using SimpleL7Proxy.Backend.Iterators;
+using SimpleL7Proxy.Proxy;
 
 namespace SimpleL7Proxy.Backend;
 
@@ -24,6 +27,7 @@ public sealed class HostCollectionSnapshot
 
   /// <summary>Named path routes ordered by longest prefix first.</summary>
   public IReadOnlyList<PathRoute> PathRoutes { get; }
+  public bool HasCallerBindings { get; }
 
   /// <summary>Unresolved route definitions retained for configuration comparisons and CRUD rebuilds.</summary>
   public IReadOnlyList<PathRouteDefinition> RouteDefinitions { get; }
@@ -60,6 +64,7 @@ public sealed class HostCollectionSnapshot
     SpecificPathHosts = specificPathHosts;
     CatchAllHosts = catchAllHosts;
     PathRoutes = pathRoutes;
+    HasCallerBindings = pathRoutes.Any(route => route.Callers != null) || configs.Any(host => host.Callers != null);
     RouteDefinitions = routeDefinitions;
     Version = version;
     _logger = logger;
@@ -129,6 +134,67 @@ public sealed class HostCollectionSnapshot
     }
 
     return null;
+  }
+
+  // Authorize the path owner before filtering by health or priority. Only members of
+  // this authorized pool may be attempted, including on a second pass or failover.
+  internal List<BaseHostHealth> ResolveAuthorizedHosts(RequestData request, bool requireBinding,
+      out PathRouteMatch? match, out string modifiedPath)
+  {
+    match = MatchRoute(request.Path);
+    var caller = request.ValidatedCallerAppId;
+    var route = match?.Route;
+    request.EventData["x-S7P-ID"] = request.MID;
+    if (caller.HasValue && caller.Value != Guid.Empty)
+      request.EventData["ValidatedCallerAppId"] = caller.Value.ToString("D");
+    else
+      request.EventData.TryRemove("ValidatedCallerAppId", out _);
+    request.EventData["MatchedRoute"] = route?.Name ?? "(unmatched)";
+
+    if (!IsUnambiguousPath(request.Path) ||
+        (request.Context?.Request.RawUrl is string raw && !IsUnambiguousPath(raw)))
+      throw new ProxyErrorException(ProxyErrorException.ErrorType.InvalidHeader, HttpStatusCode.BadRequest,
+          "Ambiguous request path is not permitted with route caller binding.");
+
+    bool Allows(FrozenSet<Guid>? callers, bool required) =>
+        callers == null ? !required : caller.HasValue && callers.Contains(caller.Value);
+    ProxyErrorException Denied() => new(ProxyErrorException.ErrorType.DisallowedAppID,
+        caller.HasValue ? HttpStatusCode.Forbidden : HttpStatusCode.Unauthorized,
+        caller.HasValue ? "Caller is not allowed on the selected route." : "A validated bearer token is required.");
+
+    List<BaseHostHealth> candidates;
+    if (match is { } named)
+    {
+      if (!Allows(named.Route.Callers, requireBinding) ||
+          (named.Route.UsesGateway && named.Route.ConfiguredHosts.Any(host => !Allows(host.Callers, false))))
+        throw Denied();
+      modifiedPath = named.ModifiedPath;
+      candidates = named.Route.GetCandidateHosts(Constants.AnyPriority);
+    }
+    else
+    {
+      candidates = IteratorFactory.ResolveHosts(this, request.Path, Constants.AnyPriority, out modifiedPath, protectedRouting: true);
+      if (candidates.Count > 0)
+        request.EventData["MatchedRoute"] = candidates[0].Config.ConfigKey;
+    }
+
+    var count = candidates.Count;
+    candidates.RemoveAll(host => !Allows(host.Config.Callers, route == null && requireBinding));
+    if (count > 0 && candidates.Count == 0)
+      throw Denied();
+    return candidates;
+  }
+
+  internal static bool IsUnambiguousPath(string target)
+  {
+    var query = target.IndexOf('?');
+    var path = target.AsSpan(0, query < 0 ? target.Length : query);
+    // Authorize only path spellings that the listener, proxy and downstream router
+    // cannot decode or collapse into different path segments. The query is opaque.
+    return path.StartsWith("/") && !path.Contains("//", StringComparison.Ordinal) &&
+        path.IndexOfAny('%', '\\', '#') < 0 &&
+        !path.Contains("/./", StringComparison.Ordinal) && !path.EndsWith("/.") &&
+        !path.Contains("/../", StringComparison.Ordinal) && !path.EndsWith("/..");
   }
 
   /// <summary>
