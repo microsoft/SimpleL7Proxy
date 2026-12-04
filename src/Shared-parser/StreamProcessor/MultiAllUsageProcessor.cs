@@ -33,6 +33,13 @@ namespace SimpleL7Proxy.StreamProcessor
         /// <param name="primaryLine">The primary line to process.</param>
         protected override void ProcessLastLines(string[] lastLines, string primaryLine)
         {
+            // Non-streaming responses: the captured lines are the complete JSON document. Read only the
+            // top-level usage, so a "usage" object inside content (e.g. a tool_use input) is never picked up.
+            // Streaming responses (SSE) never parse as a single JSON object and fall through unchanged.
+            if (TryExtractTopLevelUsage(lastLines))
+            {
+                return;
+            }
 
             //  the usage JSON is spread over multiple lines.  We need to know where it starts and end.
             int startIndex = Array.IndexOf(lastLines, primaryLine);
@@ -66,6 +73,51 @@ namespace SimpleL7Proxy.StreamProcessor
             }
 
 
+        }
+
+        // Only attempt a full JSON parse below this size; larger bodies (e.g. big embeddings responses)
+        // skip it and use the regex path exactly as before, to bound CPU/memory.
+        private const int MaxDocumentParseChars = 256 * 1024;
+
+        /// <summary>
+        /// Parses the captured lines as one JSON object and extracts its top-level "usage" / "usageMetadata"
+        /// object. Returns false (no data written) for SSE streams, partial or oversized bodies, or when the
+        /// top-level usage has no token counts - the caller then falls back to the existing regex logic.
+        /// </summary>
+        private bool TryExtractTopLevelUsage(string[] lines)
+        {
+            var text = string.Join("\n", lines).Trim();
+            if (text.Length == 0 || text.Length > MaxDocumentParseChars || text[0] != '{')
+            {
+                return false;
+            }
+
+            if (ParseJsonLine(text) is not JsonObject root ||
+                (root["usage"] ?? root["usageMetadata"]) is not JsonObject usage ||
+                !IsTokenUsage(usage))
+            {
+                return false;
+            }
+
+            ExtractAllFields(new JsonObject { ["usage"] = usage.DeepClone() }, "Usage");
+            return true;
+        }
+
+        /// <summary>
+        /// True if the object contains token counts (input_tokens, prompt_tokens, promptTokenCount, ...).
+        /// </summary>
+        private static bool IsTokenUsage(JsonObject usage)
+        {
+            foreach (var (key, value) in usage)
+            {
+                if (value is JsonValue &&
+                    (key.EndsWith("tokens", StringComparison.OrdinalIgnoreCase) ||
+                     key.EndsWith("TokenCount", StringComparison.OrdinalIgnoreCase)))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /// <summary>
