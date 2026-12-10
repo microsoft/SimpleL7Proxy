@@ -26,7 +26,7 @@ Existing `LogToEvents`/`LogToAI` selectors still control export: select `tokenom
 Choose a usage-capable backend processor to observe provider counts; observation does not select or replace the processor.
 `UsageAvailable` is true only for complete, valid input/output usage (including measured zero).
 These validity checks also apply with Tokenomics enabled; the observation switch does not disable them.
-Invalid mapped counters cannot become available by falling back to another provider schema.
+Model-based normalization rejects invalid counters recognized by any provider map; a preferred or fallback schema cannot hide them.
 Missing, partial, malformed, or invalid usage is unknown, not zero. Companion labels mixed aggregates partial, leaves unknown chart gaps,
 uses `MatchedRoute` when raw paths are absent, and groups validated caller applications separately from users.
 Keep `AdmissionMode=off` unless admission enforcement has been independently qualified.

@@ -101,45 +101,31 @@ public static class LLMHandler
             ?? fields.ToArray();
 
         var detectedProvider = ModelMap.GetUsageProvider(model);
-
-        if (detectedProvider != UsageProvider.Unknown)
-        {
-            if (TryGetUsage(
-                detectedProvider,
-                fieldSnapshot,
-                out usage,
-                out var invalid))
-            {
-                return true;
-            }
-
-            if (invalid)
-            {
-                return false;
-            }
-        }
+        usage = default;
+        var found = false;
 
         foreach (var provider in Enum.GetValues<UsageProvider>())
         {
-            if (provider == UsageProvider.Unknown ||
-                provider == detectedProvider)
+            if (provider == UsageProvider.Unknown)
             {
                 continue;
             }
 
-            if (TryGetUsage(provider, fieldSnapshot, out usage, out var invalid))
-            {
-                return true;
-            }
-
+            var matched = TryGetUsage(provider, fieldSnapshot, out var candidate, out var invalid);
             if (invalid)
             {
+                usage = default;
                 return false;
+            }
+
+            if (matched && (!found || provider == detectedProvider))
+            {
+                usage = candidate;
+                found = true;
             }
         }
 
-        usage = default;
-        return false;
+        return found;
     }
 
     private static bool TryGetUsage(
