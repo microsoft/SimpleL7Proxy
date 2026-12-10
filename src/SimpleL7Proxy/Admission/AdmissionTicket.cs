@@ -75,6 +75,13 @@ public sealed class AdmissionTicket
     public string ReservationId { get; }
     public AdmissionMode Mode { get; }
     public string PolicyVersion { get; }
+
+    /// <summary>
+    /// The policy version that admitted the request. Every price quote and settlement for this
+    /// request uses its prices, never a later policy; grants are still re-checked against the
+    /// active policy at dispatch.
+    /// </summary>
+    internal AdmissionPolicy? PriceSnapshot { get; init; }
     public string CallerAppId { get; }
 
     /// <summary>The normalized model the request was admitted for.</summary>
@@ -114,6 +121,9 @@ public sealed class AdmissionTicket
 
     internal object Gate { get; } = new();
     internal List<AdmissionSlotState> Slots => _slots;
+
+    /// <summary>The normalized model each slot was quoted and dispatched for; a slot is always settled as that model.</summary>
+    internal List<string> SlotModels { get; } = [];
 
     internal AdmissionSlotState[] SnapshotSlots()
     {

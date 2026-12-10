@@ -432,7 +432,8 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
         {
             EstimatedInputTokens = inputTokens,
             EstimatedOutputTokens = outputTokens,
-            UserKeySuffix = userSuffix
+            UserKeySuffix = userSuffix,
+            PriceSnapshot = policy
         };
 
         AdmissionReserveResult? limit = null;
@@ -464,6 +465,7 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
         lock (ticket.Gate)
         {
             ticket.Slots.Add(AdmissionSlotState.Available);
+            ticket.SlotModels.Add(model);
         }
 
         return new AdmissionResult(
@@ -563,14 +565,12 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
 
         if (dispatchModel != ticket.Model)
         {
-            var reason = CheckSubstitution(policy, ticket, dispatchModel, scopes);
+            var reason = CheckSubstitution(ticket, dispatchModel, scopes);
             if (reason is not null)
             {
                 return new AdmissionDispatchDecision(reason, enforce);
             }
         }
-
-        ticket.DispatchModel = dispatchModel;
 
         int slot;
         lock (ticket.Gate)
@@ -587,6 +587,8 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
             if (available >= 0)
             {
                 ticket.Slots[available] = AdmissionSlotState.Dispatched;
+                ticket.SlotModels[available] = dispatchModel;
+                ticket.DispatchModel = dispatchModel;
                 return AdmissionDispatchDecision.Allowed;
             }
 
@@ -628,6 +630,8 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
         lock (ticket.Gate)
         {
             ticket.Slots.Add(AdmissionSlotState.Dispatched);
+            ticket.SlotModels.Add(dispatchModel);
+            ticket.DispatchModel = dispatchModel;
         }
 
         return observed is null ? AdmissionDispatchDecision.Allowed : new AdmissionDispatchDecision(observed, false, limit);
@@ -680,6 +684,7 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
     internal async Task SettleFromUsageAsync(AdmissionTicket ticket, LLMStats usage, int statusCode)
     {
         int slot;
+        string slotModel;
         lock (ticket.Gate)
         {
             slot = ticket.Slots.IndexOf(AdmissionSlotState.InFlight);
@@ -697,9 +702,11 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
 
                 return;
             }
+
+            slotModel = ticket.SlotModels[slot];
         }
 
-        var actual = ActualAmount(ticket, usage);
+        var actual = ActualAmount(ticket, slotModel, usage);
         if (actual is null)
         {
             return;
@@ -917,14 +924,14 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
     private static AdmissionSlotState DeclinedState(AdmissionTicket ticket) =>
         ticket.DownstreamAttempts == 1 ? AdmissionSlotState.Available : AdmissionSlotState.Declined;
 
-    private AdmissionAmount? ActualAmount(AdmissionTicket ticket, LLMStats usage)
+    private static AdmissionAmount? ActualAmount(AdmissionTicket ticket, string slotModel, LLMStats usage)
     {
         long input = Math.Max(0, usage.InputTokens);
         long output = Math.Max(0, usage.OutputTokens);
         long cached = Math.Min(Math.Max(0, usage.CachedTokens), input);
         long tokens = Math.Max(usage.TotalTokens, input + output);
         AdmissionPrice? price = null;
-        var priced = _policy is { } policy && policy.TryGetPrice(ticket.DispatchModel, out price);
+        var priced = ticket.PriceSnapshot is { } snapshot && snapshot.TryGetPrice(slotModel, out price);
         if (ticket.RequiresPrice && !priced)
         {
             return null;
@@ -937,7 +944,7 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
         return reported + ticket.AttemptAmount.Times(ticket.DownstreamAttempts - 1);
     }
 
-    private string? CheckSubstitution(AdmissionPolicy policy, AdmissionTicket ticket, string dispatchModel, List<AdmissionScope> scopes)
+    private static string? CheckSubstitution(AdmissionTicket ticket, string dispatchModel, List<AdmissionScope> scopes)
     {
         if (scopes.Any(s => s.UserLimits is not null) && ticket.UserKeySuffix is null)
         {
@@ -952,7 +959,8 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
 
         if (ticket.RequiresPrice || scopes.Any(s => s.HasUsdLimit))
         {
-            if (!policy.TryGetPrice(dispatchModel, out var price))
+            // Quote the substitute with the same prices it will be settled at.
+            if (ticket.PriceSnapshot is not { } snapshot || !snapshot.TryGetPrice(dispatchModel, out var price))
             {
                 return "price_unknown";
             }
