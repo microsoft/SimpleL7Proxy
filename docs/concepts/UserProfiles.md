@@ -240,6 +240,7 @@ Enable request diagnostics to follow the named decision:
 ```http
 POST /v1/chat/completions HTTP/1.1
 X-UserProfile: alice
+Authorization: Bearer <token-for-an-app-in-DebugCallerAppIds>
 S7PDEBUG: true
 ```
 

@@ -330,7 +330,7 @@ namespace SimpleL7Proxy.Async.Jobs
                 message.Path ?? "/",
                 "POST",
                 DateTime.UtcNow,
-                new Dictionary<string, string>(){["Content-Type"] = "application/json", ["S7PDEBUG"] = "true"});
+                new Dictionary<string, string>(){["Content-Type"] = "application/json"});
 
             rd.FullURL = rd.Path; // for async requests, FullURL is same as Path
 

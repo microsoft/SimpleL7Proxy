@@ -208,7 +208,18 @@ public class RequestData : IDisposable, IAsyncDisposable
     public int LifetimeAPIMPolicyCycleCounter { get; set; } = 0;
     public int APIMPolicyCycleCounter { get; set; } = 0;
 
-    public bool Debug { get; set; }
+    public bool Debug { get; private set; }
+    internal bool DebugStream { get; private set; }
+
+    internal void ApplyDebugPolicy(IReadOnlyList<string> allowedCallerAppIds) {
+        Debug = allowedCallerAppIds.Count != 0 && ValidatedCallerAppId is { } caller && caller != Guid.Empty &&
+            string.Equals(Headers["S7PDEBUG"], "true", StringComparison.OrdinalIgnoreCase) &&
+            allowedCallerAppIds.Contains(caller.ToString("D"), StringComparer.OrdinalIgnoreCase);
+        DebugStream = Debug && string.Equals(Headers["S7PDEBUGSTREAM"], "true", StringComparison.OrdinalIgnoreCase);
+        foreach (var header in ProxyHelperUtils.DebugControlHeaders)
+            Headers.Remove(header);
+    }
+
     public bool SkipDispose { get; set; } = false;
     public ReadOnlyMemory<byte>? BodyBytes { get; set; } = null;
     public DateTime DequeueTime { get; set; }
@@ -235,6 +246,8 @@ public class RequestData : IDisposable, IAsyncDisposable
     public string FullURL { get; set; }
     public string Method { get; set; }
     public string MID { get; set; } = "";
+    // Null means no validated bearer. Empty means the signed token has no usable application ID.
+    internal Guid? ValidatedCallerAppId { get; set; }
     public string ParentId { get; set; } = "";
     public string Path { get; set; }
     public bool Requeued { get; set; } = false;
@@ -338,6 +351,8 @@ public class RequestData : IDisposable, IAsyncDisposable
 
     public void Populate(string id, Guid guid, string mid, string path, string method, DateTime enqueueTime, Dictionary<string, string> headers)
     {
+        ValidatedCallerAppId = null;
+        DebugStream = false;
         Path = path;
         Timestamp = enqueueTime;
         EnqueueTime = enqueueTime;

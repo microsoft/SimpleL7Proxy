@@ -1519,6 +1519,7 @@
     { "name": "UserSoftDeleteTTLMinutes","type":"int",   "reload":"Cold",    "default": 360,     "unit":"min",  "concept_ids": ["c-suspended-user"] },
     { "name": "ValidateAuthAppFieldName","type":"string","reload":"Warm",    "default": "authAppID","concept_ids":["c-app-id-allowlist"] },
     { "name": "ValidateAuthAppID",     "type": "bool",   "reload": "Warm",   "default": false,   "concept_ids": ["c-app-id-validation"] },
+    { "name": "DebugCallerAppIds",     "type": "string[]","reload": "Cold",  "default": [],      "concept_ids": ["c-inbound-oauth-validation"] },
     { "name": "ValidateAuthAppIDHeader","type":"string", "reload": "Warm",   "default": "X-MS-CLIENT-PRINCIPAL-ID","concept_ids":["c-app-id-validation"] },
     { "name": "ValidateAuthAppIDUrl",  "type": "string", "reload": "Warm",   "default": "",      "concept_ids":["c-app-id-validation","c-app-id-allowlist"] },
     { "name": "ValidateAuthConfig",    "type": "string", "reload": "Warm",   "default": "enabled=false, mode=none, header=S7P-KEY", "concept_ids":["c-inbound-key-validation","c-inbound-oauth-validation"] },
@@ -1582,7 +1583,7 @@
     { "name": "S7PTimeout",     "direction": "client-inbound",   "configurable_name_via": "TimeoutHeader",     "definition": "Per-request per-host timeout override in milliseconds.",                                            "concept_ids": ["c-timeout"] },
     { "name": "S7P-Iterator",   "direction": "client-inbound",   "configurable_name_via": null,                "definition": "Per-request iteration mode override. Accepted values: SinglePass and MultiPass. Missing or invalid values use the current IterationMode default.", "concept_ids": ["c-iteration-mode"] },
     { "name": "S7PAsyncMode",   "direction": "client-inbound",   "configurable_name_via": "AsyncClientRequestHeader", "definition": "Opt-in header enabling async mode for this specific request.",                           "concept_ids": ["c-opt-in-header","c-async-mode"] },
-    { "name": "S7PDEBUG",       "direction": "client-inbound",   "configurable_name_via": null,                "definition": "Set to true to enable per-request debug tracing in logs.",                                          "concept_ids": [] },
+    { "name": "S7PDEBUG",       "direction": "client-inbound",   "configurable_name_via": null,                "definition": "Requests local debug tracing only for validated bearer applications in DebugCallerAppIds. Never forwarded.", "concept_ids": ["c-inbound-oauth-validation"] },
     { "name": "S7PREQUEUE",     "direction": "backend-response", "configurable_name_via": null,                "definition": "Set by a backend on a 429 response to signal the proxy should requeue the request.",                "concept_ids": ["c-s7prequeue-header","c-requeue"] },
     { "name": "retry-after-ms", "direction": "backend-response", "configurable_name_via": null,                "definition": "Preferred backend requeue delay in milliseconds.",                                                   "concept_ids": ["c-retry-after","c-requeue"] },
     { "name": "Retry-After",    "direction": "backend-response", "configurable_name_via": null,                "definition": "Backend requeue delay in seconds, used when retry-after-ms is absent.",                               "concept_ids": ["c-retry-after","c-requeue"] }

@@ -23,6 +23,7 @@ using SimpleL7Proxy.Async.ServiceBus;
 using SimpleL7Proxy.Rules;
 
 using Shared.HealthProbe;
+using Shared.Auth;
 
 
 namespace SimpleL7Proxy;
@@ -504,7 +505,6 @@ public class Server : BackgroundService, IConfigChangeSubscriber
 
                             try
                             {
-                                rd.Debug = rd.Headers["S7PDEBUG"] != null && string.Equals(rd.Headers["S7PDEBUG"], "true", StringComparison.OrdinalIgnoreCase);
                                 string? authAppID = rd.Headers[_options.ValidateAuthAppIDHeader];
                                 var authValidator = _authValidator;
 
@@ -516,11 +516,6 @@ public class Server : BackgroundService, IConfigChangeSubscriber
                                     string message = string.Empty;
                                     var authMode = authValidator.ValidateAuthMode;
 
-                                    if (rd.Debug)
-                                    {
-                                        _logger.LogInformation($"[{rd.Guid}] Auth Length: {incomingKey?.Length ?? 0} isBearer: {isBearer}");
-                                    }
-
                                     if (incomingKey is null)
                                     {
                                         message = "Not Authorized : No auth provided";
@@ -528,7 +523,7 @@ public class Server : BackgroundService, IConfigChangeSubscriber
                                     else if (isBearer && authMode is IncomingAuthModeEnum.Mixed or IncomingAuthModeEnum.OAuth2)
                                     {
                                         var token = incomingKey["Bearer ".Length..].Trim();
-                                        (isValid, message, authAppID) = await ValidateBearerTokenAsync(token, message, authValidator);
+                                        (isValid, message, authAppID) = await ValidateBearerTokenAsync(token, message, authValidator, rd, _logger);
                                     }
                                     else if (authMode is IncomingAuthModeEnum.Mixed or IncomingAuthModeEnum.Key)
                                     {
@@ -550,33 +545,21 @@ public class Server : BackgroundService, IConfigChangeSubscriber
                                     }
                                 }
 
-                                if (_options.ValidateAuthAppID)
+                                if (_options.ValidateAuthAppID && (string.IsNullOrEmpty(authAppID) || !_userProfile.IsAuthAppIDValid(authAppID)))
                                 {
-                                    if (!string.IsNullOrEmpty(authAppID) && _userProfile.IsAuthAppIDValid(authAppID))
-                                    {
-                                        if (rd.Debug)
-                                            _logger.LogInformation($"[{rd.Guid}] AuthAppID {authAppID} is valid.");
-                                    }
-                                    else
-                                    {
-                                        if (rd.Debug)
-                                            _logger.LogInformation("AuthAppID {AuthAppID} is invalid.", rd.Headers[_options.ValidateAuthAppIDHeader]);
-
-                                        throw new ProxyErrorException(
-                                            ProxyErrorException.ErrorType.DisallowedAppID,
-                                            HttpStatusCode.Forbidden,
-                                            "Invalid AuthAppID: " + rd.Headers[_options.ValidateAuthAppIDHeader]
-                                        );
-                                    }
+                                    throw new ProxyErrorException(
+                                        ProxyErrorException.ErrorType.DisallowedAppID,
+                                        HttpStatusCode.Forbidden,
+                                        "Invalid AuthAppID"
+                                    );
                                 }
 
                                 // Remove any disallowed headers (FrozenSet for O(1) contains, but iterate to remove)
                                 foreach (var header in _disallowedHeaders)
                                 {
-                                    if (rd.Debug && !string.IsNullOrEmpty(rd.Headers.Get(header)))
-                                        _logger.LogInformation("Disallowed header {Header} removed from request.", header);
                                     rd.Headers.Remove(header);
                                 }
+                                rd.ApplyDebugPolicy(_options.DebugCallerAppIds);
 
                                 // Normalize path once: ensure non-empty and starts with '/'
                                 if (string.IsNullOrEmpty(rd.Path))
@@ -961,12 +944,15 @@ public class Server : BackgroundService, IConfigChangeSubscriber
         return (false, message);
     }
 
-    private async Task<(bool isValid, string message, string appid)> ValidateBearerTokenAsync(
+    internal static async Task<(bool isValid, string message, string appid)> ValidateBearerTokenAsync(
         string token,
         string message,
-        IncomingAuthValidator authValidator)
+        IncomingAuthValidator authValidator,
+        RequestData request,
+        ILogger logger)
     {
         var appid = string.Empty;
+        request.ValidatedCallerAppId = null;
 
         if (string.IsNullOrWhiteSpace(token))
         {
@@ -1011,12 +997,14 @@ public class Server : BackgroundService, IConfigChangeSubscriber
                 }
             }
 
+            request.ValidatedCallerAppId = appid.Length == 36 && Guid.TryParseExact(appid, "D", out var caller)
+                ? caller : Guid.Empty;
             return (true, message, appid);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, $"An error occurred while validating the token: {ex.Message}");
-            return (false, "An error occurred while validating the token: " + ex.Message, appid);
+            logger.LogError("Bearer token validation failed ({ErrorType}).", ex.GetType().Name);
+            return (false, "Bearer token validation failed.", appid);
         }
     }
 

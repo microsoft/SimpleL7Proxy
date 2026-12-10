@@ -26,7 +26,7 @@ Use response content, headers, logs, and request-stage evidence to determine whe
 
 ```bash
 curl -sS -D response.headers -o response.body \
-	-H "S7PDEBUG: true" http://<proxy-host>/<request-path>
+	http://<proxy-host>/<request-path>
 cat response.headers response.body
 ```
 

@@ -92,6 +92,7 @@ public static class ConfigParser
         ("UserSoftDeleteTTLMinutes", "UserSoftDeleteTTLMinutes"),
         ("UseSharedIterators", "UseSharedIterators"),
         ("ValidateAuthAppFieldName", "ValidateAuthAppFieldName"),
+        ("DebugCallerAppIds", "DebugCallerAppIds"),
         ("ValidateAuthAppID", "ValidateAuthAppID"),
         ("ValidateAuthAppIDHeader", "ValidateAuthAppIDHeader"),
         ("ValidateAuthAppIDUrl", "ValidateAuthAppIDUrl"),

@@ -91,6 +91,8 @@ public class ProxyConfig
     public string ValidateAuthAppIDUrl { get; set; } = ""; // e.g. "file:authappids.json" or "http://configservice/authappids"
     [ConfigOption("Profiles:Auth:ValidateAppIDEnabled")]
     public bool ValidateAuthAppID { get; set; } = false;
+    [ConfigOption("Profiles:Auth:DebugCallerAppIds", Mode = ConfigMode.Cold)]
+    public List<string> DebugCallerAppIds { get; set; } = [];
     [ConfigOption("Profiles:Auth:ValidateAppIDHeader")]
     public string ValidateAuthAppIDHeader { get; set; } = "X-MS-CLIENT-PRINCIPAL-ID";
     [ConfigOption("Profiles:Auth:ValidateFieldName")]
@@ -380,6 +382,7 @@ public class ProxyConfig
 
         // Clone collection properties so mutations don't leak between instances.
         clone.AcceptableStatusCodes = (int[])AcceptableStatusCodes.Clone();
+        clone.DebugCallerAppIds = new List<string>(DebugCallerAppIds);
         clone.DependancyHeaders = new List<string>(DependancyHeaders);
         clone.DisallowedHeaders = new List<string>(DisallowedHeaders);
         clone.LogAllRequestHeadersExcept = new List<string>(LogAllRequestHeadersExcept);
@@ -471,6 +474,10 @@ public class ProxyConfig
                     ? parsed : currentValue,
             _ => throw new NotSupportedException($"ApplyFieldFromEnv: unsupported property type {type.Name} for {propertyName}")
         };
+
+        if (propertyName == nameof(DebugCallerAppIds) && resolved is List<string> ids &&
+            ids.Any(id => !Guid.TryParseExact(id, "D", out var parsed) || parsed == Guid.Empty))
+            throw new FormatException("DebugCallerAppIds must contain only nonempty, hyphenated application GUIDs.");
 
         prop.SetValue(this, resolved);
         if (string.Equals(propertyName, nameof(RequiredHeaders), StringComparison.Ordinal))
