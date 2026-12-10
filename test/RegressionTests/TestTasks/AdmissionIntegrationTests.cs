@@ -125,6 +125,89 @@ public sealed partial class PolicyScenarioIntegrationTests
             });
     }
 
+    [DataTestMethod]
+    [DataRow("off")]
+    [DataRow("enforce")]
+    [RegressionTestCase(
+        "admission-refusal",
+        "Untrusted request input cannot satisfy route caller binding",
+        "Through the real listener, a missing or wrong key, a valid key, a forged principal header and an unsigned bearer must all return 401 before admission and never reach the caller-bound backend.")]
+    [TestCategory("Integration")]
+    [TestCategory("Admission")]
+    [Timeout(120_000)]
+    public async Task CallerBoundRoute_UntrustedInputNeverReachesBackend(string admissionMode)
+    {
+        const string boundCaller = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        const string validKey = "loopback-test-key";
+        static string Segment(string json) => Convert.ToBase64String(Encoding.UTF8.GetBytes(json))
+            .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        var unsignedBearer = "Bearer " + Segment("{\"alg\":\"none\",\"typ\":\"JWT\"}") + "." +
+            Segment($"{{\"appid\":\"{boundCaller}\",\"azp\":\"{boundCaller}\"}}") + ".";
+
+        await RunAdmissionScenarioAsync(
+            "caller-binding-" + admissionMode,
+            new Dictionary<string, string>
+            {
+                ["AdmissionMode"] = admissionMode,
+                ["ValidateAuthConfig"] = "enabled=true;mode=key;header=S7P-KEY",
+                ["ValidateAuthKey1"] = validKey,
+                ["RequireRouteCallerBinding"] = "true",
+                ["Host_retry_after"] =
+                    "host=http://127.0.0.1:{BACKEND_A_PORT}; path=/; processor=DefaultStream; " +
+                    $"probe=/health; enabled=true; callers={boundCaller}"
+            },
+            async (proxyPort, backendUrl, eventLogPath, timeout) =>
+            {
+                using var proxyClient = new HttpClient
+                {
+                    BaseAddress = new Uri($"http://127.0.0.1:{proxyPort}"),
+                    Timeout = timeout
+                };
+                var requestPaths = new List<string>();
+                foreach (var (name, key) in new (string, string?)[]
+                {
+                    ("missing-key", null),
+                    ("wrong-key", "wrong-key"),
+                    ("valid-key", validKey),
+                    ("unsigned-bearer", unsignedBearer)
+                })
+                {
+                    var requestPath = $"/caller-binding-{name}-{Guid.NewGuid():N}";
+                    requestPaths.Add(requestPath);
+                    using var request = new HttpRequestMessage(HttpMethod.Post, requestPath)
+                    {
+                        Content = new StringContent("{\"model\":\"gpt-4o\",\"max_tokens\":10}", Encoding.UTF8, "application/json")
+                    };
+                    request.Headers.TryAddWithoutValidation("X-MS-CLIENT-PRINCIPAL-ID", boundCaller);
+                    if (key is not null)
+                    {
+                        request.Headers.TryAddWithoutValidation("S7P-KEY", key);
+                    }
+
+                    using var response = await proxyClient.SendAsync(request);
+                    var responseText = await response.Content.ReadAsStringAsync();
+                    Assert.AreEqual(HttpStatusCode.Unauthorized, response.StatusCode, $"{name}: {responseText}");
+                    StringAssert.Contains(responseText, "A validated bearer token is required.", name);
+                    Assert.IsFalse(response.Headers.Contains("S7P-Admission-Decision"), $"{name} reached admission.");
+                }
+
+                using var backendClient = new HttpClient
+                {
+                    BaseAddress = new Uri(backendUrl),
+                    Timeout = TimeSpan.FromSeconds(10)
+                };
+                using var statsResponse = await backendClient.GetAsync("/stress-stats");
+                statsResponse.EnsureSuccessStatusCode();
+                using var stats = JsonDocument.Parse(await statsResponse.Content.ReadAsStringAsync());
+                foreach (var requestPath in requestPaths)
+                {
+                    Assert.IsFalse(
+                        stats.RootElement.TryGetProperty(requestPath, out _),
+                        $"{requestPath} was forwarded to the caller-bound backend.");
+                }
+            });
+    }
+
     private async Task RunAdmissionScenarioAsync(
         string name,
         IReadOnlyDictionary<string, string> environment,
