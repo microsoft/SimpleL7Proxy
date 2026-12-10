@@ -9,6 +9,26 @@ Depending on whether you are serving live users, high-priority business workflow
 
 ## Where do you want to start?
 
+### Observe metadata without Tokenomics enforcement
+
+`ObserveRequestMetadata=false` is a cold, default-off setting (`Logging:ObserveRequestMetadata` in App Configuration).
+When enabled with `TokenomicsEnable=false`, it observes the request model and the existing response processor's usage;
+it does not change request bytes, routing, model selection, headers, admission, retries, or metrics submission.
+
+```text
+TokenomicsEnable=false
+ObserveRequestMetadata=true
+EventModelLabels=gpt-4o,gpt-4o-mini
+```
+
+Only allowlisted models appear in the existing `Model` event field; an empty allowlist emits no model.
+Existing `LogToEvents`/`LogToAI` selectors still control export: select `tokenomics` to receive request-outcome summaries.
+Choose a usage-capable backend processor to observe provider counts; observation does not select or replace the processor.
+`UsageAvailable` is true only for complete, valid input/output usage (including measured zero).
+Missing, partial, malformed, or invalid usage is unknown, not zero. Companion labels mixed aggregates partial, leaves unknown chart gaps,
+uses `MatchedRoute` when raw paths are absent, and groups validated caller applications separately from users.
+Keep `AdmissionMode=off` unless admission enforcement has been independently qualified.
+
 <table>
 <tr>
 <td width="33%" valign="top">
