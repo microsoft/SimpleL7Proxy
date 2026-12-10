@@ -42,11 +42,14 @@ public sealed partial class PolicyScenarioIntegrationTests
                 Assert.AreEqual("caller_unverified", response.Headers.GetValues("S7P-Admission-Reason").Single());
                 Assert.AreEqual("it-1", response.Headers.GetValues("S7P-Admission-Policy-Version").Single());
 
-                var admissionEvent = await WaitForAdmissionEventAsync(eventLogPath, requestPath, timeout);
+                var mid = ExportedId(response.Headers.GetValues("S7P-ID").Single());
+                var admissionEvent = await WaitForAdmissionEventAsync(eventLogPath, mid, timeout);
                 Assert.AreEqual("S7P-CustomEvent", GetProperty(admissionEvent, "Type"));
                 Assert.AreEqual("deny", GetProperty(admissionEvent, "Decision"));
                 Assert.AreEqual("caller_unverified", GetProperty(admissionEvent, "Reason"));
                 Assert.AreEqual("it-1", GetProperty(admissionEvent, "PolicyVersion"));
+                Assert.IsFalse(admissionEvent.TryGetProperty("Route", out _));
+                Assert.IsFalse(admissionEvent.TryGetProperty("ValidatedCallerAppId", out _));
 
                 using var backendClient = new HttpClient
                 {
@@ -196,7 +199,7 @@ public sealed partial class PolicyScenarioIntegrationTests
         }
     }
 
-    private static async Task<JsonElement> WaitForAdmissionEventAsync(string eventLogPath, string requestPath, TimeSpan timeout)
+    private static async Task<JsonElement> WaitForAdmissionEventAsync(string eventLogPath, string mid, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;
         while (DateTime.UtcNow < deadline)
@@ -212,7 +215,7 @@ public sealed partial class PolicyScenarioIntegrationTests
                             using var document = JsonDocument.Parse(line);
                             var root = document.RootElement;
                             if (GetProperty(root, "Event") == "S7P-Admission" &&
-                                GetProperty(root, "Route") == requestPath)
+                                GetProperty(root, "MID") == mid)
                             {
                                 return root.Clone();
                             }
@@ -232,6 +235,6 @@ public sealed partial class PolicyScenarioIntegrationTests
             await Task.Delay(100);
         }
 
-        throw new TimeoutException($"Timed out waiting for the S7P-Admission event for {requestPath} in {eventLogPath}.");
+        throw new TimeoutException($"Timed out waiting for the S7P-Admission event for {mid} in {eventLogPath}.");
     }
 }

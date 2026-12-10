@@ -37,7 +37,7 @@ public sealed class AdmissionTests : IRegressionTestMetadata
         var (controller, _, events) = Create("off", policy: null, ledger: new UnavailableAdmissionLedger("down"));
         using var rd = Request(caller: null, Body("gpt-4o", 100));
 
-        await controller.AdmitAsync(rd, verifiedCallerAppId: null);
+        await controller.AdmitAsync(rd);
         await controller.BeforeDispatchAsync(rd);
         controller.EndAttempt(rd, null, false);
         await controller.SettleFromResponseAsync(rd, 200);
@@ -61,9 +61,9 @@ public sealed class AdmissionTests : IRegressionTestMetadata
         using var first = Request(CallerA, body);
         using var second = Request(CallerA, body);
         using var third = Request(CallerA, body);
-        await controller.AdmitAsync(first, CallerA);
-        await controller.AdmitAsync(second, CallerA);
-        var refused = await Assert.ThrowsExceptionAsync<ProxyErrorException>(() => controller.AdmitAsync(third, CallerA));
+        await controller.AdmitAsync(first);
+        await controller.AdmitAsync(second);
+        var refused = await Assert.ThrowsExceptionAsync<ProxyErrorException>(() => controller.AdmitAsync(third));
 
         Assert.AreEqual((HttpStatusCode)429, refused.StatusCode);
         Assert.AreEqual(ProxyErrorException.ErrorType.Rejected, refused.Type);
@@ -143,7 +143,7 @@ public sealed class AdmissionTests : IRegressionTestMetadata
         rd.Headers["X-MS-CLIENT-PRINCIPAL-ID"] = CallerA;
         rd.Headers["S7PPriorityKey"] = "high";
 
-        var refused = await Assert.ThrowsExceptionAsync<ProxyErrorException>(() => controller.AdmitAsync(rd, verifiedCallerAppId: null));
+        var refused = await Assert.ThrowsExceptionAsync<ProxyErrorException>(() => controller.AdmitAsync(rd));
         var emptyGuid = await controller.EvaluateAsync(Input(Guid.Empty.ToString(), Body("gpt-4o", 10)));
         var notGuid = await controller.EvaluateAsync(Input("caller-a", Body("gpt-4o", 10)));
         var noGrant = await Create("enforce", Policy(Scope(CallerB, "*", limits: null))).Controller.EvaluateAsync(Input(CallerA, Body("gpt-4o", 10)));
@@ -309,7 +309,7 @@ public sealed class AdmissionTests : IRegressionTestMetadata
 
         Assert.IsTrue(controller.TryActivatePolicy(Policy(Scope(CallerA, "*", limits: "\"hourlyTokens\": 5"), version: "v2"), out _));
         using var rd = Request(CallerA, Body("gpt-4o", 10));
-        var refused = await Assert.ThrowsExceptionAsync<ProxyErrorException>(() => controller.AdmitAsync(rd, CallerA));
+        var refused = await Assert.ThrowsExceptionAsync<ProxyErrorException>(() => controller.AdmitAsync(rd));
 
         Assert.AreEqual("Admission denied: token_limit_exceeded", refused.Message);
         Assert.AreEqual("v2", rd.EventData["S7P-Admission-Policy-Version"]);
@@ -371,7 +371,7 @@ public sealed class AdmissionTests : IRegressionTestMetadata
         var (controller, ledger, _) = Create("enforce", Policy(Scope(CallerA, "*", limits: "\"hourlyTokens\": 100000")));
         using var rd = Request(CallerA, Body("gpt-4o", 100));
 
-        await controller.AdmitAsync(rd, CallerA);
+        await controller.AdmitAsync(rd);
         Assert.IsTrue(Usage(ledger, CallerA, "*").Tokens > 0);
         await controller.CompleteAsync(rd);
 
@@ -566,7 +566,7 @@ public sealed class AdmissionTests : IRegressionTestMetadata
         rd.Headers["X-App-User"] = "alice@example.test";
         rd.Headers["Authorization"] = "Bearer token-value";
 
-        await controller.AdmitAsync(rd, CallerA);
+        await controller.AdmitAsync(rd);
         await controller.CompleteAsync(rd);
 
         var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -588,6 +588,40 @@ public sealed class AdmissionTests : IRegressionTestMetadata
         Assert.AreEqual(CallerA, events[0]["CallerAppId"]);
         Assert.AreEqual(Chat, events[0]["Operation"]);
         Assert.AreEqual(ChatPath, events[0]["Route"]);
+    }
+
+    [TestMethod]
+    public async Task BudgetRefusalAndRevokedDispatchProjectReservationFactsWithoutLedgerKeys() {
+        var (controller, _, events) = Create("enforce", Policy(
+            Scope(CallerA, "gpt-4o", limits: "\"hourlyUsd\": 0.01"),
+            prices: "\"priceUnit\":\"usdPerMillionTokens\",\"prices\":{\"gpt-4o\":{\"input\":10,\"output\":100}},"));
+        var body = Body("gpt-4o", 60);
+        using var first = Request(CallerA, body);
+        using var second = Request(CallerA, body);
+        await controller.AdmitAsync(first);
+        await Assert.ThrowsExceptionAsync<ProxyErrorException>(() => controller.AdmitAsync(second));
+        Assert.IsTrue(controller.TryActivatePolicy(Policy(Scope(CallerB, "*", null), version: "v2"), out _));
+        await Assert.ThrowsExceptionAsync<ProxyErrorException>(() => controller.BeforeDispatchAsync(first));
+        await controller.CompleteAsync(first);
+
+        var projected = events.Select(new EventExportPolicy().Project).ToArray();
+        Assert.AreEqual(4, projected.Length);
+        Assert.AreEqual("budget_exceeded", projected[1]["Reason"]);
+        Assert.AreEqual("429", projected[1]["Status"]);
+        Assert.AreEqual("hour", projected[1]["Window"]);
+        Assert.IsTrue(DateTimeOffset.TryParseExact(projected[1]["ResetAt"], "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out _));
+        Assert.AreEqual((body.Length * 0.00001m + 60 * 0.0001m).ToString("0.########",
+            System.Globalization.CultureInfo.InvariantCulture), projected[1]["EstimatedUsd"]);
+        Assert.AreEqual("S7P-AdmissionDispatch", projected[2]["Event"]);
+        Assert.AreEqual("403", projected[2]["Status"]);
+        Assert.AreEqual("grant_revoked", projected[2]["Reason"]);
+        Assert.AreEqual("v1", projected[2]["PolicyVersion"]); // Identifies the reservation ticket, not the later policy.
+        Assert.AreEqual("1", projected[3]["SlotsReleased"]);
+        Assert.IsTrue(projected.All(e => !e.ContainsKey("ReservationId") && !e.ContainsKey("Key") && !e.ContainsKey("Route")));
+        first.Populate("", Guid.NewGuid(), "restored", ChatPath, "POST", DateTime.UtcNow, []);
+        Assert.IsNull(first.Admission);
+        Assert.IsNull(first.ValidatedCallerAppId);
     }
 
     [TestMethod]
@@ -640,6 +674,7 @@ public sealed class AdmissionTests : IRegressionTestMetadata
             Path = ChatPath,
             Method = "POST",
             Guid = Guid.NewGuid(),
+            ValidatedCallerAppId = caller is null ? null : Guid.Parse(caller),
             BodyBytes = Encoding.UTF8.GetBytes(body)
         };
         rd.MID = rd.Guid.ToString("N");

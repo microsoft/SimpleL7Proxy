@@ -66,6 +66,8 @@ namespace SimpleL7Proxy.Events
     internal Guid? ExportSubject { get; set; }
     internal string? ExportRoute { get; set; }
     internal string? ExportBackendKey { get; set; }
+    // Only dedicated admission events get this provenance, never request dictionaries or pooled copies.
+    internal (string Kind, string? PolicyVersion)? ExportAdmission { get; init; }
 
     /// <summary>
     /// Exposes the options for <see cref="ProxyEventInitializer"/> to read during config refresh.

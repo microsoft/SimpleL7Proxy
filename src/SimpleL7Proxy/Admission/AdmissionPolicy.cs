@@ -198,7 +198,7 @@ public sealed partial class AdmissionPolicy
         }
 
         var version = ReadString(root, "version", "policy") ?? throw Invalid("policy.version is required");
-        if (!VersionPattern().IsMatch(version))
+        if (!IsValidVersion(version))
         {
             throw Invalid("policy.version must be 1-64 characters: letters, digits, '.', '_', ':' or '-'");
         }
@@ -498,7 +498,9 @@ public sealed partial class AdmissionPolicy
 
     private static FormatException Invalid(string message) => new(message);
 
-    [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")]
+    internal static bool IsValidVersion(string version) => VersionPattern().IsMatch(version);
+
+    [GeneratedRegex(@"\A[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\z")]
     private static partial Regex VersionPattern();
 
     [GeneratedRegex("^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$")]

@@ -365,6 +365,7 @@ public class RequestData : IDisposable, IAsyncDisposable
     public void Populate(string id, Guid guid, string mid, string path, string method, DateTime enqueueTime, Dictionary<string, string> headers)
     {
         ValidatedCallerAppId = null;
+        Admission = null;
         EventData.ExportCaller = null;
         EventData.ExportSubject = null;
         EventData.ExportRoute = null;

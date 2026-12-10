@@ -162,7 +162,33 @@ public sealed class EventExportPrivacyTests {
         Assert.ThrowsException<FormatException>(() => new EventExportPolicy(new() { EventModelLabels = ["name@example.invalid"] }));
     }
 
-    private sealed class Recorder : IEventClient, ITelemetryChannel {
+    [TestMethod]
+    public void AdmissionDimensionsRequireProducerProvenanceAndBoundedValues() {
+        var policy = new EventExportPolicy();
+        var fake = new ProxyEvent { Type = EventType.CustomEvent,
+            ["Event"] = "S7P-Admission", ["Decision"] = "allow", ["Reason"] = "granted",
+            ["PolicyVersion"] = "forged-version", ["Slots"] = "1" };
+        var plain = policy.Project(fake);
+        foreach (var key in fake.Keys) Assert.IsFalse(plain.ContainsKey(key), key);
+
+        var admission = new ProxyEvent { Type = EventType.CustomEvent, ExportAdmission = ("S7P-Admission", "v2:canary"),
+            ["Event"] = "S7P-AdmissionSettlement", ["CallerAppId"] = Guid.NewGuid().ToString("D"),
+            ["PolicyVersion"] = "forged-version", ["Decision"] = "granted", ["Reason"] = Marker,
+            ["Ledger"] = Marker, ["Operation"] = Marker, ["EstimatedUsd"] = "-1", ["EstimatedTokens"] = "-1",
+            ["Window"] = Marker, ["ResetAt"] = Marker, ["Slots"] = "1" };
+        var projected = policy.Project(admission);
+        Assert.AreEqual("v2:canary", projected["PolicyVersion"]);
+        Assert.AreEqual("S7P-Admission", projected["Event"]);
+        foreach (var key in admission.Keys.Except(["Event", "PolicyVersion"])) Assert.IsFalse(projected.ContainsKey(key), key);
+        Assert.IsFalse(projected.ContainsKey("ValidatedCallerAppId"));
+
+        var settlement = policy.Project(new ProxyEvent { Type = EventType.CustomEvent,
+            ExportAdmission = ("S7P-AdmissionSettlement", "name@example.invalid"), ["Slots"] = "11", ["SlotsReleased"] = "1" });
+        Assert.IsFalse(settlement.ContainsKey("PolicyVersion") || settlement.ContainsKey("Slots"));
+        Assert.AreEqual("1", settlement["SlotsReleased"]);
+    }
+
+    internal sealed class Recorder : IEventClient, ITelemetryChannel {
         internal List<string> Events { get; } = [];
         internal List<string> Telemetry { get; } = [];
         public void SendData(string? value) => Events.Add(value!);

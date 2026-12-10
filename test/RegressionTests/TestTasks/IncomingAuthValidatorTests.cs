@@ -1,12 +1,19 @@
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Microsoft.ApplicationInsights;
+using Microsoft.ApplicationInsights.Extensibility;
 using Shared.Auth;
+using SimpleL7Proxy.Admission;
 using SimpleL7Proxy.Backend;
 using SimpleL7Proxy.Config;
+using SimpleL7Proxy.Events;
 using SimpleL7Proxy.Proxy;
 using System.Net;
 using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using Tests.Helpers;
 
 namespace SimpleL7Proxy.Test;
@@ -316,6 +323,89 @@ public sealed class IncomingAuthValidatorTests : IRegressionTestMetadata
             new PathRouteDefinition("Path_a", "/a/v1", ["Host_member"], false, callers: routeCallers),
             new PathRouteDefinition("Path_b", "/b/v1", ["Host_member"], false, callers: catchAllCallers)
         ], NullLogger.Instance);
+
+    [DataTestMethod, DoNotParallelize]
+    [DataRow("enforce", AppA, "allow", "granted")]
+    [DataRow("enforce", AppB, "deny", "no_grant")]
+    [DataRow("observe", AppB, "would-deny", "no_grant")]
+    [DataRow("off", AppA, null, null)]
+    public async Task SignedRouteAdmissionUsesSameIdentityAndExportsOnlyMetadata(string mode, string app, string? decision, string? reason) {
+        const string marker = "private-fixture-content";
+        var validator = CreateOAuthValidator();
+        using var rsa = RSA.Create(2048);
+        var key = new RsaSecurityKey(rsa);
+        validator.validationParameters.ConfigurationManager = null;
+        validator.validationParameters.IssuerSigningKey = key;
+        var token = CreateToken(new JsonWebTokenHandler(), new SigningCredentials(key, SecurityAlgorithms.RsaSha256),
+            new() { ["azp"] = app });
+        using var rd = new RequestData { MID = Guid.NewGuid().ToString("N"), Path = "/a/v1/chat/completions?q=" + marker,
+            Method = "POST", BodyBytes = Encoding.UTF8.GetBytes("""{"model":"catalog","max_tokens":10,"prompt":"private-fixture-content"}""") };
+        rd.Headers["X-MS-CLIENT-PRINCIPAL-ID"] = AppA;
+        rd.Headers["S7PDEBUG"] = "true";
+        rd.EventData["PolicyVersion"] = rd.EventData["MatchedRoute"] = marker;
+        Assert.IsTrue((await Server.ValidateBearerTokenAsync(token, "", validator, rd, NullLogger.Instance)).isValid);
+        Assert.AreEqual(1, BuildRouting($"{AppA}|{AppB}", null).ResolveAuthorizedHosts(rd, true, out _, out _).Count);
+        rd.ApplyDebugPolicy([AppA]);
+        Assert.AreEqual(app == AppA, rd.Debug);
+        Assert.IsNull(rd.Headers["S7PDEBUG"]);
+
+        var options = new ProxyConfig { AdmissionMode = mode, AdmissionAllowEphemeralLedger = true, EventModelLabels = ["catalog"],
+            AdmissionPolicy = JsonSerializer.Serialize(new { schema = 1, version = "v1:fixture",
+                scopes = new[] { new { caller = AppA, model = "catalog", limits = new { hourlyTokens = 10000 } } } }) };
+        var ledger = new InMemoryAdmissionLedger();
+        var controller = new AdmissionController(options, ledger, NullLogger.Instance, TimeProvider.System);
+        var wire = new EventExportPrivacyTests.Recorder();
+        using var ai = TelemetryConfiguration.CreateDefault();
+        ai.TelemetryChannel = wire;
+        ai.ConnectionString = $"InstrumentationKey={Guid.NewGuid():D}";
+        var previous = (ProxyEvent.AIAttr, ProxyEvent.ConAttr, ProxyEvent.EventAttr);
+        ProxyEvent.Initialize(Options.Create(options), wire, telemetryClient: new TelemetryClient(ai));
+        ProxyEvent.EventAttr = ProxyEvent.AIAttr = LogTargetAttr.From(["*"]);
+        ProxyEvent.ConAttr = new();
+        try {
+            if (decision == "deny") {
+                var denied = await Assert.ThrowsExceptionAsync<ProxyErrorException>(() => controller.AdmitAsync(rd));
+                Assert.AreEqual(HttpStatusCode.Forbidden, denied.StatusCode);
+            } else {
+                await controller.AdmitAsync(rd);
+            }
+            if (mode == "off") {
+                await controller.BeforeDispatchAsync(rd);
+                await controller.CompleteAsync(rd);
+                Assert.IsNull(rd.Admission);
+                Assert.AreEqual(0, ledger.ReservationCount);
+                Assert.AreEqual(0, wire.Events.Count + wire.Telemetry.Count);
+                Assert.IsFalse(rd.EventData.ContainsKey(AdmissionController.DecisionHeader));
+                return;
+            }
+            using var json = JsonDocument.Parse(wire.Events.Single());
+            var data = json.RootElement;
+            foreach (var (field, expected) in new Dictionary<string, string?> {
+                ["Event"] = "S7P-Admission", ["Mode"] = mode, ["Decision"] = decision, ["Reason"] = reason,
+                ["Status"] = decision == "deny" ? "403" : "200", ["PolicyVersion"] = "v1:fixture",
+                ["MatchedRoute"] = "Path_a", ["ValidatedCallerAppId"] = app, ["Model"] = "catalog"
+            }) {
+                Assert.AreEqual(expected, data.GetProperty(field).GetString(), field);
+                StringAssert.Contains(wire.Telemetry.Single(), expected!);
+            }
+            Assert.AreEqual(decision == "allow", rd.Admission is not null);
+            Assert.AreEqual(decision == "allow" ? 1 : 0, ledger.ReservationCount);
+            if (rd.Admission is not null) {
+                Assert.AreEqual("unpriced", data.GetProperty("EstimatedUsd").GetString());
+                Assert.AreEqual((rd.BodyBytes!.Value.Length + 10).ToString(), data.GetProperty("EstimatedTokens").GetString());
+                await controller.CompleteAsync(rd);
+                using var settlement = JsonDocument.Parse(wire.Events[1]);
+                Assert.AreEqual("S7P-AdmissionSettlement", settlement.RootElement.GetProperty("Event").GetString());
+                Assert.AreEqual("1", settlement.RootElement.GetProperty("SlotsReleased").GetString());
+                Assert.AreEqual(data.GetProperty("MID").GetString(), settlement.RootElement.GetProperty("MID").GetString());
+            }
+            Assert.IsFalse(data.TryGetProperty("Route", out _) || data.TryGetProperty("CallerAppId", out _));
+            Assert.IsFalse(wire.Events.Concat(wire.Telemetry).Any(s => s.Contains(marker) || s.Contains(token)));
+        } finally {
+            (ProxyEvent.AIAttr, ProxyEvent.ConAttr, ProxyEvent.EventAttr) = previous;
+            ProxyEvent.Initialize(Options.Create(new ProxyConfig()), new EventExportPrivacyTests.Recorder());
+        }
+    }
 
     private static void AssertDenied(HostCollectionSnapshot snapshot, RequestData request, HttpStatusCode status)
     {

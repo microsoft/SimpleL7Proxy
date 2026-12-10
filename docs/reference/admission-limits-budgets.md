@@ -220,7 +220,7 @@ AdmissionPolicy = {"schema":1,"version":"2026-12-10.2", ...}   # Warm: applied o
 
 - `AdmissionPolicy` is a Warm setting; a valid new version replaces the active one atomically.
 - An invalid document, or an existing version with different content, is rejected and logged; the previous version stays active.
-- Every decision event and refusal includes `PolicyVersion`.
+- When a policy is active, decision events and refusals include its validated version. No version is invented when a policy is unavailable.
 
 > [!WARNING]
 > Last-good retention means an **invalid** revocation leaves the old grant active. Validate documents before publishing them.
@@ -277,18 +277,19 @@ AdmissionMode = observe
 
 ## Events and Headers
 
-**Admission events carry metadata only: no prompt content, user attribute values, tokens or secrets.**
+**Admission custom events export the decision, not the request.** Only events created by the admission controller can emit the admission schema. The Event Hub/file/custom clients and custom Application Insights event share this projection.
 
 | Event (`Event` field) | Emitted when | Fields |
 |---|---|---|
-| `S7P-Admission` | Every admission decision | `Mode`, `Ledger`, `LedgerDurable`, `Route`, `Decision`, `Reason`, `PolicyVersion`, `CallerAppId`, `Model`, `Operation`, `EstimatedTokens`, `EstimatedUsd`, `Window`, `ResetAt` |
-| `S7P-AdmissionDispatch` | A dispatch check refuses or would refuse | Ticket fields plus `Decision`, `Reason`, `Window`, `ResetAt` |
-| `S7P-AdmissionSettlement` | The request completes | Ticket fields plus slot counts by outcome |
+| `S7P-Admission` | Every admission decision | `Decision` (`allow`, `deny`, `would-deny`), enumerated `Reason`, optional nonnegative `EstimatedTokens` and `EstimatedUsd` (or `unpriced`), `Window` and UTC `ResetAt` for a limit refusal |
+| `S7P-AdmissionDispatch` | A dispatch check refuses or would refuse | `Decision`, `Reason`, optional `Window` and UTC `ResetAt` |
+| `S7P-AdmissionSettlement` | A ticket completes | `Slots`, `SlotsReleased`, `SlotsRetained`, `SlotsDeclined`, `SlotsSettled`, `SettlementErrors` (0-10); estimates and slot returns are not reported provider consumption |
 
 - Events use event type `CustomEvent`; include `custom` in `LogToEvents` to emit them.
-- `Route` is the request path without the query string. `EstimatedUsd` is `unpriced` when no price applies.
-- Refusals add response headers `S7P-Admission-Decision`, `S7P-Admission-Reason`, `S7P-Admission-Policy-Version`, and, for limit refusals, `S7P-Admission-Window` and `S7P-Admission-Reset` (UTC ISO 8601).
-- Request event data also carries `S7P-Admission-Decision`, `S7P-Admission-Reason` and `S7P-Admission-Policy-Version`.
+- Common fields when available: `Mode`, `LedgerDurable`, `PolicyVersion` from the policy used for the decision/ticket, catalog `Operation`, approved `Model`/`DispatchModel`, verified `ValidatedCallerAppId` and configured `MatchedRoute`. `Ledger` is emitted only for `memory` and `unavailable`; arbitrary ledger names, reservation IDs, ledger keys, raw `Route` and dictionary `CallerAppId` are not exported. A custom logger cannot add them back.
+- Use non-sensitive policy revision labels (1-64 allowed characters). Model labels require `EventModelLabels`; no match means the field is absent. Join using the projected `MID`, not the original request ID, URL or user. See [Observability](../concepts/observability.md) for aliases and correlation.
+- Pre-queue refusals add response headers `S7P-Admission-Decision`, `S7P-Admission-Reason`, `S7P-Admission-Policy-Version` (when available), and, for limit refusals, `S7P-Admission-Window` and `S7P-Admission-Reset` (UTC ISO 8601). Dispatch and settlement events identify the reservation ticket's policy revision; they do not prove which revision was active later.
+- The request's internal `S7P-Admission-*` properties do not expand the schema of other event types. Migrate consumers of those internal fields to the dedicated admission event. Ordinary `ILogger` and SDK automatic instrumentation are separate from this projection.
 
 ---
 

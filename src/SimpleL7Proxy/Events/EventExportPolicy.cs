@@ -2,6 +2,8 @@ using System.Collections.Frozen;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using SharedParser.Tokenomics.LLM.Catalog;
+using SimpleL7Proxy.Admission;
 using SimpleL7Proxy.Config;
 using SimpleL7Proxy.Tokenomics;
 
@@ -52,6 +54,22 @@ internal sealed class EventExportPolicy {
             }
         }
 
+        if (source.ExportAdmission is { } admission && source.Type == EventType.CustomEvent) {
+            ProjectAdmission(source, result, admission.Kind, admission.PolicyVersion);
+        } else {
+            ProjectStandardFields(source, result);
+        }
+        if (source.Exception != null || (int)result.Status >= 400 || source.ContainsKey("Error") ||
+            result.Type is EventType.Exception or EventType.ServerError or EventType.ProxyError or EventType.Authentication) {
+            result["ErrorClass"] = source.Exception is Proxy.S7PClientReadException ? "ClientRead" : (int)result.Status switch {
+                401 or 403 => "Authorization", 408 or 504 => "Timeout", 429 => "Throttled",
+                >= 500 => "ServerError", >= 400 => "ClientError", _ => "Error"
+            };
+        }
+        return result;
+    }
+
+    private void ProjectStandardFields(ProxyEvent source, ProxyEvent result) {
         foreach (var (key, value) in source) {
             switch (key) {
                 case "Model": case "RequestedModel": case "EffectiveModel": case "ModelBefore": case "ModelAfter":
@@ -108,14 +126,49 @@ internal sealed class EventExportPolicy {
         }
         if (result.Type == EventType.Tokenomics && result.GetValueOrDefault("RecordKind") == "RequestOutcome" && result.Status != 0)
             result["StatusCode"] = result["Status"];
-        if (source.Exception != null || (int)result.Status >= 400 || source.ContainsKey("Error") ||
-            result.Type is EventType.Exception or EventType.ServerError or EventType.ProxyError or EventType.Authentication) {
-            result["ErrorClass"] = source.Exception is Proxy.S7PClientReadException ? "ClientRead" : (int)result.Status switch {
-                401 or 403 => "Authorization", 408 or 504 => "Timeout", 429 => "Throttled",
-                >= 500 => "ServerError", >= 400 => "ClientError", _ => "Error"
-            };
+    }
+
+    private void ProjectAdmission(ProxyEvent source, ProxyEvent result, string kind, string? version) {
+        if (kind is not ("S7P-Admission" or "S7P-AdmissionDispatch" or "S7P-AdmissionSettlement")) return;
+        result["Event"] = kind;
+        if (version is not null && AdmissionPolicy.IsValidVersion(version)) result["PolicyVersion"] = version;
+        var settlement = kind == "S7P-AdmissionSettlement";
+        foreach (var (key, value) in source) {
+            switch (key) {
+                case "Mode" when value is "enforce" or "observe":
+                case "LedgerDurable" when value is "true" or "false":
+                case "Ledger" when value is "memory" or "unavailable":
+                case "Operation" when Enum.IsDefined(typeof(LLMApiEnum), value):
+                case "Model" or "DispatchModel" when _models.Contains(value):
+                case "Decision" when !settlement && value is AdmissionController.DecisionAllow or AdmissionController.DecisionDeny or AdmissionController.DecisionWouldDeny:
+                case "Reason" when !settlement && value is "granted" or "caller_unverified" or "no_grant" or "policy_unavailable"
+                    or "admission_mode_invalid" or "body_too_large" or "body_read_timeout" or "body_read_failed" or "admission_busy"
+                    or "request_ambiguous" or "ledger_not_durable" or "input_exceeds_grant" or "output_bound_invalid"
+                    or "output_bound_required" or "output_bound_exceeds_grant" or "user_attribute_required" or "user_attribute_invalid"
+                    or "price_unknown" or "token_limit_exceeded" or "budget_exceeded" or "ledger_unavailable" or "admission_state_missing"
+                    or "grant_revoked" or "model_substitution_exceeds_reservation" or "paid_attempts_exhausted":
+                case "Window" when !settlement && value is "hour" or "day" or "month":
+                case "EstimatedUsd" when kind == "S7P-Admission" && value == "unpriced":
+                    result[key] = value;
+                    break;
+                case "EstimatedUsd" when kind == "S7P-Admission":
+                    if (value.Length <= 38 && decimal.TryParse(value, NumberStyles.AllowDecimalPoint, Culture, out var usd) &&
+                        value == usd.ToString("0.########", Culture)) result[key] = value;
+                    break;
+                case "EstimatedTokens" when kind == "S7P-Admission":
+                    if (long.TryParse(value, NumberStyles.None, Culture, out var tokens)) result[key] = tokens.ToString(Culture);
+                    break;
+                case "ResetAt" when !settlement:
+                    if (DateTime.TryParseExact(value, "yyyy-MM-dd'T'HH:mm:ss'Z'", Culture,
+                        DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var reset))
+                        result[key] = AdmissionWindows.Format(reset);
+                    break;
+                case "Slots" or "SlotsReleased" or "SlotsRetained" or "SlotsDeclined" or "SlotsSettled" or "SettlementErrors" when settlement:
+                    if (uint.TryParse(value, NumberStyles.None, Culture, out var slots) && slots <= AdmissionPolicy.MaxPaidAttemptsCeiling)
+                        result[key] = slots.ToString(Culture);
+                    break;
+            }
         }
-        return result;
     }
 
     private static bool IsLabel(string? value) => value is { Length: > 0 and <= 64 } &&

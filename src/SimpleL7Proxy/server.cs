@@ -539,9 +539,6 @@ public class Server : BackgroundService, IConfigChangeSubscriber
                         }
                         else
                         {
-                            // Set only from a validated bearer token; never from client headers.
-                            string? verifiedCallerAppId = null;
-
                             try
                             {
                                 string? authAppID = rd.Headers[_options.ValidateAuthAppIDHeader];
@@ -566,9 +563,6 @@ public class Server : BackgroundService, IConfigChangeSubscriber
                                     {
                                         var token = incomingKey["Bearer ".Length..].Trim();
                                         (isValid, message, authAppID) = await ValidateBearerTokenAsync(token, message, authValidator, rd, _logger);
-                                        verifiedCallerAppId = isValid && rd.ValidatedCallerAppId is { } validatedCaller && validatedCaller != Guid.Empty
-                                            ? validatedCaller.ToString("D")
-                                            : null;
                                     }
                                     else if (authMode is IncomingAuthModeEnum.Mixed or IncomingAuthModeEnum.Key)
                                     {
@@ -786,7 +780,7 @@ public class Server : BackgroundService, IConfigChangeSubscriber
                                 // Admission: verified caller, grant, token limit and budget checks before queue insertion.
                                 if (_admission is { Enabled: true } admission && rd.Type != RequestType.StatusCheck)
                                 {
-                                    await admission.AdmitAsync(rd, verifiedCallerAppId).ConfigureAwait(false);
+                                    await admission.AdmitAsync(rd).ConfigureAwait(false);
                                 }
 
                                 // Publish Queued before handing the request to workers so it cannot race with Processing.

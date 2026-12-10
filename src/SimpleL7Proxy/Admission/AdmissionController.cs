@@ -236,7 +236,7 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
     /// Admits a request after authentication and before queue insertion. Throws a
     /// <see cref="ProxyErrorException"/> with the refusal status when the request is refused.
     /// </summary>
-    public async Task AdmitAsync(RequestData rd, string? verifiedCallerAppId)
+    public async Task AdmitAsync(RequestData rd)
     {
         ArgumentNullException.ThrowIfNull(rd);
         if (!Enabled)
@@ -249,7 +249,7 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
         var userHeader = _policy?.UserAttributeHeader;
         var input = new AdmissionInput(
             ReservationIdFor(rd),
-            verifiedCallerAppId,
+            rd.ValidatedCallerAppId?.ToString("D"),
             info.Model ?? string.Empty,
             RequestTransformer.ModelApiName(rd.Path ?? string.Empty).ToString(),
             body.Length,
@@ -510,6 +510,7 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
         rd.EventData["S7P-Admission-Reason"] = decision.Reason;
         EmitTicketEvent("S7P-AdmissionDispatch", rd.Admission, rd, ev =>
         {
+            ev.Status = decision.Refuse ? HttpStatusCode.Forbidden : HttpStatusCode.OK;
             ev["Decision"] = outcome;
             ev["Reason"] = decision.Reason;
             AddLimit(ev, decision.Limit);
@@ -1203,7 +1204,7 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
 
     private void EmitDecisionEvent(string name, AdmissionInput input, AdmissionResult result, RequestData? rd)
     {
-        var ev = NewEvent(name, rd);
+        var ev = NewEvent(name, rd, result.PolicyVersion);
         ev.Status = (HttpStatusCode)result.StatusCode;
         ev["Decision"] = result.Decision;
         ev["Reason"] = result.Reason;
@@ -1223,7 +1224,7 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
 
     private void EmitTicketEvent(string name, AdmissionTicket? ticket, RequestData? rd, Action<ProxyEvent> addFields)
     {
-        var ev = NewEvent(name, rd);
+        var ev = NewEvent(name, rd, ticket?.PolicyVersion);
         if (ticket is not null)
         {
             ev["PolicyVersion"] = ticket.PolicyVersion;
@@ -1237,11 +1238,15 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
         Publish(ev);
     }
 
-    private ProxyEvent NewEvent(string name, RequestData? rd)
+    private ProxyEvent NewEvent(string name, RequestData? rd, string? policyVersion)
     {
         var ev = new ProxyEvent(24)
         {
             Type = EventType.CustomEvent,
+            ExportAdmission = (name, policyVersion),
+            ExportCaller = rd?.EventData.ExportCaller,
+            ExportSubject = rd?.EventData.ExportSubject,
+            ExportRoute = rd?.EventData.ExportRoute,
             MID = rd?.MID ?? string.Empty,
             ParentId = rd?.ParentId is { Length: > 0 } parentId ? parentId : rd?.MID ?? string.Empty,
             Method = rd?.Method ?? "GET"
