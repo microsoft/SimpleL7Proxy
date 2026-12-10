@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 
@@ -6,6 +8,9 @@ namespace SimpleL7Proxy.Test;
 
 public sealed partial class PolicyScenarioIntegrationTests
 {
+    private const string AdmissionTestPolicy =
+        "{\"schema\":1,\"version\":\"it-1\",\"scopes\":[{\"caller\":\"*\",\"model\":\"*\",\"limits\":{\"hourlyTokens\":100000}}]}";
+
     [TestMethod]
     [RegressionTestCase(
         "admission-refusal",
@@ -16,6 +21,112 @@ public sealed partial class PolicyScenarioIntegrationTests
     [Timeout(120_000)]
     public async Task Admission_EnforceWithoutVerifiedCaller_RefusesBeforeBackend()
     {
+        await RunAdmissionScenarioAsync(
+            "refusal",
+            new Dictionary<string, string>(),
+            async (proxyPort, backendUrl, eventLogPath, timeout) =>
+            {
+                var requestPath = "/admission-refusal-" + Guid.NewGuid().ToString("N");
+                using var proxyClient = new HttpClient
+                {
+                    BaseAddress = new Uri($"http://127.0.0.1:{proxyPort}"),
+                    Timeout = timeout
+                };
+                using var content = new StringContent("{\"model\":\"gpt-4o\",\"max_tokens\":10}", Encoding.UTF8, "application/json");
+                using var response = await proxyClient.PostAsync(requestPath, content);
+                var responseText = await response.Content.ReadAsStringAsync();
+
+                Assert.AreEqual(HttpStatusCode.Forbidden, response.StatusCode, responseText);
+                StringAssert.Contains(responseText, "Admission denied: caller_unverified");
+                Assert.AreEqual("deny", response.Headers.GetValues("S7P-Admission-Decision").Single());
+                Assert.AreEqual("caller_unverified", response.Headers.GetValues("S7P-Admission-Reason").Single());
+                Assert.AreEqual("it-1", response.Headers.GetValues("S7P-Admission-Policy-Version").Single());
+
+                var admissionEvent = await WaitForAdmissionEventAsync(eventLogPath, requestPath, timeout);
+                Assert.AreEqual("S7P-CustomEvent", GetProperty(admissionEvent, "Type"));
+                Assert.AreEqual("deny", GetProperty(admissionEvent, "Decision"));
+                Assert.AreEqual("caller_unverified", GetProperty(admissionEvent, "Reason"));
+                Assert.AreEqual("it-1", GetProperty(admissionEvent, "PolicyVersion"));
+
+                using var backendClient = new HttpClient
+                {
+                    BaseAddress = new Uri(backendUrl),
+                    Timeout = TimeSpan.FromSeconds(10)
+                };
+                using var statsResponse = await backendClient.GetAsync("/stress-stats");
+                statsResponse.EnsureSuccessStatusCode();
+                using var stats = JsonDocument.Parse(await statsResponse.Content.ReadAsStringAsync());
+                Assert.IsFalse(
+                    stats.RootElement.TryGetProperty(requestPath, out _),
+                    "The refused request was forwarded to the backend.");
+            });
+    }
+
+    [TestMethod]
+    [RegressionTestCase(
+        "admission-refusal",
+        "A slow request upload does not block other requests",
+        "Admission reads request bodies off the accept loop, so a client that stalls its upload delays only its own request.")]
+    [TestCategory("Integration")]
+    [TestCategory("Admission")]
+    [Timeout(120_000)]
+    public async Task Admission_SlowUpload_DoesNotBlockOtherRequests()
+    {
+        const int bodyReadTimeoutMs = 4_000;
+        await RunAdmissionScenarioAsync(
+            "slow-upload",
+            new Dictionary<string, string> { ["AdmissionBodyReadTimeoutMs"] = bodyReadTimeoutMs.ToString() },
+            async (proxyPort, _, _, timeout) =>
+            {
+                using var slowClient = new TcpClient();
+                await slowClient.ConnectAsync(IPAddress.Loopback, proxyPort);
+                await using var slowStream = slowClient.GetStream();
+                var slowStarted = Stopwatch.StartNew();
+                await slowStream.WriteAsync(Encoding.ASCII.GetBytes(
+                    "POST /admission-slow-upload HTTP/1.1\r\n" +
+                    $"Host: 127.0.0.1:{proxyPort}\r\n" +
+                    "Content-Type: application/json\r\n" +
+                    "Content-Length: 100\r\n" +
+                    "Connection: close\r\n\r\n" +
+                    "{\"model\":"));
+                await slowStream.FlushAsync();
+                await Task.Delay(500);
+
+                using var proxyClient = new HttpClient
+                {
+                    BaseAddress = new Uri($"http://127.0.0.1:{proxyPort}"),
+                    Timeout = timeout
+                };
+                var fastStarted = Stopwatch.StartNew();
+                using var content = new StringContent("{\"model\":\"gpt-4o\",\"max_tokens\":10}", Encoding.UTF8, "application/json");
+                using var response = await proxyClient.PostAsync("/admission-fast", content);
+                fastStarted.Stop();
+
+                Assert.AreEqual(HttpStatusCode.Forbidden, response.StatusCode);
+                Assert.AreEqual("caller_unverified", response.Headers.GetValues("S7P-Admission-Reason").Single());
+                Assert.IsTrue(
+                    fastStarted.Elapsed < TimeSpan.FromMilliseconds(bodyReadTimeoutMs / 2),
+                    $"The second request waited {fastStarted.ElapsedMilliseconds} ms behind the stalled upload.");
+
+                using var readCancellation = new CancellationTokenSource(timeout);
+                using var slowResponse = new MemoryStream();
+                await slowStream.CopyToAsync(slowResponse, readCancellation.Token);
+                slowStarted.Stop();
+                var slowText = Encoding.ASCII.GetString(slowResponse.ToArray());
+
+                StringAssert.StartsWith(slowText, "HTTP/1.1 408");
+                StringAssert.Contains(slowText, "body_read_timeout");
+                Assert.IsTrue(
+                    slowStarted.Elapsed >= TimeSpan.FromMilliseconds(bodyReadTimeoutMs - 1_000),
+                    $"The stalled request completed after {slowStarted.ElapsedMilliseconds} ms, before its body read timed out.");
+            });
+    }
+
+    private async Task RunAdmissionScenarioAsync(
+        string name,
+        IReadOnlyDictionary<string, string> environment,
+        Func<int, string, string, TimeSpan, Task> scenario)
+    {
         var timeout = TimeSpan.FromSeconds(45);
         var pythonExecutable = Environment.GetEnvironmentVariable("CIRCUIT_BREAKER_TEST_PYTHON") ?? "python3";
         var proxyAssembly = Path.Combine(AppContext.BaseDirectory, "proxy-runtime", "SimpleL7Proxy.dll");
@@ -25,7 +136,7 @@ public sealed partial class PolicyScenarioIntegrationTests
 
         var artifactRoot = Path.Combine(
             Path.GetTempPath(),
-            $"simplel7proxy-admission-test-{DateTime.UtcNow:yyyyMMddHHmmss}-{Guid.NewGuid():N}");
+            $"simplel7proxy-admission-{name}-{DateTime.UtcNow:yyyyMMddHHmmss}-{Guid.NewGuid():N}");
         Directory.CreateDirectory(artifactRoot);
         TestContext.WriteLine($"Admission test artifacts: {artifactRoot}");
 
@@ -50,8 +161,12 @@ public sealed partial class PolicyScenarioIntegrationTests
             proxyEnvironment["IterationMode"] = "SinglePass";
             proxyEnvironment["AdmissionMode"] = "enforce";
             proxyEnvironment["AdmissionAllowEphemeralLedger"] = "true";
-            proxyEnvironment["AdmissionPolicy"] =
-                "{\"schema\":1,\"version\":\"it-1\",\"scopes\":[{\"caller\":\"*\",\"model\":\"*\",\"limits\":{\"hourlyTokens\":100000}}]}";
+            proxyEnvironment["AdmissionPolicy"] = AdmissionTestPolicy;
+            foreach (var (key, value) in environment)
+            {
+                proxyEnvironment[key] = value;
+            }
+
             proxy = LoggedProcess.Start(
                 "admission proxy",
                 CreateIteratorProxyStartInfo(
@@ -64,39 +179,7 @@ public sealed partial class PolicyScenarioIntegrationTests
                 Path.Combine(artifactRoot, "proxy.stderr.log"));
             await WaitForActiveBackendsAsync(proxy, eventLogPath, expectedCount: 1, timeout);
 
-            var requestPath = "/admission-refusal-" + Guid.NewGuid().ToString("N");
-            using var proxyClient = new HttpClient
-            {
-                BaseAddress = new Uri($"http://127.0.0.1:{proxyPort}"),
-                Timeout = timeout
-            };
-            using var content = new StringContent("{\"model\":\"gpt-4o\",\"max_tokens\":10}", Encoding.UTF8, "application/json");
-            using var response = await proxyClient.PostAsync(requestPath, content);
-            var responseText = await response.Content.ReadAsStringAsync();
-
-            Assert.AreEqual(HttpStatusCode.Forbidden, response.StatusCode, responseText);
-            StringAssert.Contains(responseText, "Admission denied: caller_unverified");
-            Assert.AreEqual("deny", response.Headers.GetValues("S7P-Admission-Decision").Single());
-            Assert.AreEqual("caller_unverified", response.Headers.GetValues("S7P-Admission-Reason").Single());
-            Assert.AreEqual("it-1", response.Headers.GetValues("S7P-Admission-Policy-Version").Single());
-
-            var admissionEvent = await WaitForAdmissionEventAsync(eventLogPath, requestPath, timeout);
-            Assert.AreEqual("S7P-CustomEvent", GetProperty(admissionEvent, "Type"));
-            Assert.AreEqual("deny", GetProperty(admissionEvent, "Decision"));
-            Assert.AreEqual("caller_unverified", GetProperty(admissionEvent, "Reason"));
-            Assert.AreEqual("it-1", GetProperty(admissionEvent, "PolicyVersion"));
-
-            using var backendClient = new HttpClient
-            {
-                BaseAddress = new Uri(backendUrl),
-                Timeout = TimeSpan.FromSeconds(10)
-            };
-            using var statsResponse = await backendClient.GetAsync("/stress-stats");
-            statsResponse.EnsureSuccessStatusCode();
-            using var stats = JsonDocument.Parse(await statsResponse.Content.ReadAsStringAsync());
-            Assert.IsFalse(
-                stats.RootElement.TryGetProperty(requestPath, out _),
-                "The refused request was forwarded to the backend.");
+            await scenario(proxyPort, backendUrl, eventLogPath, timeout);
         }
         finally
         {
