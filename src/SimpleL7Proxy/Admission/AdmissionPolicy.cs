@@ -215,13 +215,17 @@ public sealed partial class AdmissionPolicy
             {
                 if (bytesPerToken.ValueKind != JsonValueKind.Number ||
                     !bytesPerToken.TryGetDouble(out inputBytesPerToken) ||
-                    double.IsNaN(inputBytesPerToken) || inputBytesPerToken <= 0 || inputBytesPerToken > 16)
+                    double.IsNaN(inputBytesPerToken) || inputBytesPerToken < 0.25 || inputBytesPerToken > 16)
                 {
-                    throw Invalid("estimation.inputBytesPerToken must be a number greater than 0 and at most 16");
+                    throw Invalid("estimation.inputBytesPerToken must be a number from 0.25 to 16");
                 }
             }
 
             defaultMaxOutputTokens = ReadPositiveLong(estimation, "defaultMaxOutputTokens", "estimation");
+            if (defaultMaxOutputTokens > AdmissionController.MaxOutputBound)
+            {
+                throw Invalid($"estimation.defaultMaxOutputTokens must be at most {AdmissionController.MaxOutputBound}");
+            }
             maxPaidAttempts = ReadAttemptCount(estimation, "maxPaidAttempts") ?? maxPaidAttempts;
             downstreamAttemptsPerDispatch = ReadAttemptCount(estimation, "downstreamAttemptsPerDispatch") ?? downstreamAttemptsPerDispatch;
         }

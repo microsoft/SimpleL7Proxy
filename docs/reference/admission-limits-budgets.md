@@ -65,8 +65,11 @@ Admission control refuses a request **before it is queued or sent to any backend
 | `Admission:Policy` | `AdmissionPolicy` | Warm | `""` | Policy JSON document (schema 1). Empty means no policy; enabled modes then refuse with `policy_unavailable`. |
 | `Admission:Ledger` | `AdmissionLedger` | Cold | `memory` | `memory`, or the full type name of an `IAdmissionLedger` implementation in the proxy assembly. A type that cannot be created installs a ledger that refuses every reservation (`ledger_unavailable`). |
 | `Admission:AllowEphemeralLedger` | `AdmissionAllowEphemeralLedger` | Cold | `false` | Permits enforce mode with a non-durable ledger. Test and single-replica evaluation only. |
-| `Admission:MaxBodyBytes` | `AdmissionMaxBodyBytes` | Cold | `16777216` | Largest request body read for estimation. Larger bodies are refused with `body_too_large` (413) in enforce mode. |
+| `Admission:MaxBodyBytes` | `AdmissionMaxBodyBytes` | Cold | `16777216` | Largest request body read for estimation. A larger declared `Content-Length` is refused with `body_too_large` (413) in enforce mode and forwarded unread in observe mode. A body that grows past the limit while being read is refused in every mode. |
 | `Admission:BodyReadTimeoutMs` | `AdmissionBodyReadTimeoutMs` | Cold | `5000` | Time allowed to read the body at admission. Expiry refuses with `body_read_timeout` (408) in every enabled mode. |
+
+> [!NOTE]
+> Bodies are read on background tasks, never on the listener's accept loop, so a slow upload delays only its own request. At most `MaxQueueLength` reads run at once. A request beyond that limit is refused with `admission_busy` (503) in enforce mode and forwarded unread in observe mode.
 
 ### Policy document (schema 1)
 
@@ -85,8 +88,8 @@ Admission control refuses a request **before it is queued or sent to any backend
 | `userAttribute.header` | With `userLimits` | none | Header carrying the caller's own user attribute (maximum 256 characters). |
 | `priceUnit` | With `prices` | none | `usdPerToken` or `usdPerMillionTokens`. |
 | `prices.<model>` | For dollar limits | none | `input`, `output` (required) and `cachedInput` (defaults to `input`). |
-| `estimation.inputBytesPerToken` | No | `1` | Bytes per input token, greater than 0 and at most 16. Lower is more conservative. |
-| `estimation.defaultMaxOutputTokens` | No | none | Output bound used when the request has none and no matching scope sets `maxOutputTokens`. |
+| `estimation.inputBytesPerToken` | No | `1` | Bytes per input token, from 0.25 to 16. Lower is more conservative. |
+| `estimation.defaultMaxOutputTokens` | No | none | Output bound (at most 1,000,000,000) used when the request has none and no matching scope sets `maxOutputTokens`. It is multiplied by the request's `n` or `candidateCount`. |
 | `estimation.maxPaidAttempts` | No | `1` | Paid dispatch slots per request, 1–10. |
 | `estimation.downstreamAttemptsPerDispatch` | No | `1` | Worst-case provider attempts per proxy dispatch, 1–10. |
 
@@ -141,12 +144,13 @@ client ──► listener ──► bearer validation ──► ADMISSION ─┬
 
 ```text
 inputTokens  = ceil(bodyBytes / inputBytesPerToken)
-outputTokens = max(max_tokens, max_completion_tokens, max_output_tokens, generationConfig.maxOutputTokens) × max(n, candidateCount)
+outputTokens = (max(max_tokens, max_completion_tokens, max_output_tokens, generationConfig.maxOutputTokens) or defaultMaxOutputTokens) × max(n, candidateCount)
 slotTokens   = (inputTokens + outputTokens) × downstreamAttemptsPerDispatch
 ```
 
 - A request is refused with `token_limit_exceeded` (429) when `used + reserved + slotTokens > limit` for any key and window.
 - When a scope sets `maxOutputTokens`, the request MUST carry an explicit output bound (`output_bound_required`, 400) no larger than the grant (`output_bound_exceeds_grant`, 400). The proxy does not rewrite request bodies.
+- A body that repeats `model`, an output bound, `n` or `generationConfig` is refused with `request_ambiguous` (400), because a backend may read a different duplicate than admission.
 - Concurrent reservations are serialized inside the ledger, so parallel requests never push recorded usage past a limit.
 
 > [!TIP]
@@ -233,7 +237,7 @@ AdmissionMode = observe
 
 - Refusals become decision `would-deny` with the same reason; the request continues with status 200.
 - Reservations are recorded even past limits, so observed usage reflects real demand.
-- Body read failures (`body_read_timeout`, `body_read_failed`) and `admission_mode_invalid` still refuse in observe mode.
+- Body read failures (`body_read_timeout`, `body_read_failed`, and `body_too_large` while reading) and `admission_mode_invalid` still refuse in observe mode.
 
 > [!TIP]
 > **Symptom:** observe mode shows `ledger_not_durable`. **Cause:** the `memory` ledger is in use. **Check:** this is expected; it becomes a refusal only in enforce mode.
@@ -250,6 +254,8 @@ AdmissionMode = observe
 | `body_too_large` | 413 | Admit | Body exceeds `AdmissionMaxBodyBytes` |
 | `body_read_timeout` | 408 | Admit | Body not read within `AdmissionBodyReadTimeoutMs` |
 | `body_read_failed` | 400 | Admit | Body could not be read |
+| `admission_busy` | 503 | Admit | `MaxQueueLength` body reads are already in progress |
+| `request_ambiguous` | 400 | Admit | The body repeats `model`, an output bound, `n` or `generationConfig` |
 | `ledger_not_durable` | 503 | Admit | Enforce mode with a non-durable ledger and `AdmissionAllowEphemeralLedger=false` |
 | `no_grant` | 403 | Admit | No scope matches caller, model and operation |
 | `input_exceeds_grant` | 413 | Admit | Estimated input exceeds `maxInputTokens` |
@@ -332,6 +338,8 @@ Policy: caller `1111…` on `gpt-4o`, `hourlyTokens: 2000`, `hourlyUsd: 1.00`, p
 | Ledger loss fails closed | `LedgerUnavailableOrEphemeral_FailsClosed` | 503 `ledger_unavailable` / `ledger_not_durable` |
 | No zero-usage on cancellation | `CancellationOrMissingUsageAfterDispatch_RetainsReservation` | Reservation stays charged |
 | Settings load from environment | `EnvironmentVariables_ConfigureAdmission` | Every admission variable applied |
+| Slow uploads never block the listener | `Admission_SlowUpload_DoesNotBlockOtherRequests` (integration) | Another request is answered while one upload stalls |
+| Duplicate properties cannot hide a bound | `DuplicateProperties_AreRefusedAsAmbiguous` | 400 `request_ambiguous`, nothing reserved |
 
 Run: `dotnet test/RegressionTests/bin/Debug/net10.0/SimpleL7Proxy.Test.dll --filter "FullyQualifiedName~Admission"` after building the test project. The integration case requires Python 3 (`CIRCUIT_BREAKER_TEST_PYTHON`) and permission to bind a local HTTP listener.
 
@@ -346,7 +354,7 @@ Run: `dotnet test/RegressionTests/bin/Debug/net10.0/SimpleL7Proxy.Test.dll --fil
 - **Policy publication:** activation trusts the configuration source; authenticated publication and signed versions are not implemented.
 - **Async requests:** admission state is not persisted with async requests; rehydrated async work without in-process admission state is refused with `admission_state_missing` in enforce mode. Background status checks are not charged.
 - **Downstream usage:** gateways behind the proxy do not report per-attempt usage; `downstreamAttemptsPerDispatch` is a worst-case bound, not a measurement.
-- **Body read:** the body is read in the accept loop, bounded by `AdmissionBodyReadTimeoutMs`; a slow upload delays acceptance of other requests up to that bound.
+- **Body buffering:** admitted bodies stay in memory while queued, so peak memory can reach `MaxQueueLength` × `AdmissionMaxBodyBytes`. Size these settings together.
 - **Retry-After:** refusals currently use the proxy's generic `Retry-After` value, not the window reset time.
 
 ---

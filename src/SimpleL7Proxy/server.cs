@@ -10,6 +10,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Channels;
 using SimpleL7Proxy.Backend;
 using SimpleL7Proxy.Backend.Iterators;
 using SimpleL7Proxy.Async.BlobStorage;
@@ -333,6 +334,13 @@ public class Server : BackgroundService, IConfigChangeSubscriber
         using var ctr = cancellationToken.Register(() => tcs.TrySetResult());
         var ptimer = new PeriodicTimer(TimeSpan.FromMilliseconds(100));
 
+        // Admission reads request bodies off this loop; buffered requests come back through this channel.
+        var admissionReady = _admission is { Enabled: true }
+            ? Channel.CreateUnbounded<HttpListenerContext>(new UnboundedChannelOptions { SingleReader = true })
+            : null;
+        Task<HttpListenerContext>? pendingContext = null;
+        Task<HttpListenerContext>? pendingBuffered = null;
+
         while (!cancellationToken.IsCancellationRequested)
         {
             ProxyEvent ed = null!;
@@ -340,13 +348,30 @@ public class Server : BackgroundService, IConfigChangeSubscriber
             try
             {
                 // Use the CancellationToken to asynchronously wait for an HTTP request.
-                var getContextTask = _httpListener.GetContextAsync();
+                var getContextTask = pendingContext ??= _httpListener.GetContextAsync();
+                var bufferedTask = admissionReady is null
+                    ? null
+                    : pendingBuffered ??= admissionReady.Reader.ReadAsync(cancellationToken).AsTask();
 
-                var completedTask = await Task.WhenAny(getContextTask, tcs.Task).ConfigureAwait(false);
+                var completedTask = bufferedTask is null
+                    ? await Task.WhenAny(getContextTask, tcs.Task).ConfigureAwait(false)
+                    : await Task.WhenAny(getContextTask, bufferedTask, tcs.Task).ConfigureAwait(false);
 
-                if (completedTask == getContextTask)
+                if (completedTask == getContextTask || completedTask == bufferedTask)
                 {
-                    var lc = await getContextTask.ConfigureAwait(false);
+                    var bodyBuffered = completedTask == bufferedTask;
+                    HttpListenerContext lc;
+                    if (bodyBuffered)
+                    {
+                        pendingBuffered = null;
+                        lc = await bufferedTask!.ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        pendingContext = null;
+                        lc = await getContextTask.ConfigureAwait(false);
+                    }
+
                     if (lc == null || lc.Request == null)
                     {
                         continue;
@@ -385,6 +410,13 @@ public class Server : BackgroundService, IConfigChangeSubscriber
                     if (probePath is Constants.Health or Constants.HealthDetail or Constants.ForceGC)
                     {
                         isprobe = true;
+                    }
+
+                    // Admission needs the body; read it without blocking this loop, then process the request when it returns.
+                    if (!bodyBuffered && !isprobe && admissionReady is not null && _admission!.RequiresBodyBuffer(lc) &&
+                        _admission.TryBufferBody(lc, admissionReady.Writer))
+                    {
+                        continue;
                     }
 
                     int priority = _options.DefaultPriority;
