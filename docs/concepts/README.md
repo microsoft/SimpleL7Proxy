@@ -1,29 +1,43 @@
 # Understanding the SimpleL7Proxy
 
-SimpleL7Proxy manages the lifecycle of an AI request from arrival through execution, retry, and completion. Before processing begins, the proxy can enrich the request using a user profile that supplies priority, model overrides, async permissions, and reporting metadata.
+The SimpleL7Proxy sits in front of your endpoints and manages the lifecycle of an AI request from arrival through execution, retry, and completion. The goal is to stay out of your way when things are calm and keep you online when they aren’t. At its simplest, the proxy can be configured as an simple LLM router: handling the authentication layer and retry logic while simultenously running thousands of requests. 
 
-Incoming requests are admitted through backpressure controls and placed into priority-aware queues. Priority determines not only processing order, but also which regions, endpoints, capacity pools, and retry paths are available. Critical workloads can access additional capacity and more aggressive failover behavior, while lower-priority workloads may be delayed, requeued, or restricted to specific backend resources.
+The proxy also includes toggleable features such as observability, user-profile enrichment and rules, priority-based queueing, token usage accounting and cost tracking, quota enforcement, model routing and substitution, LLM API response-format mapping, and asynchronous processing for long-running requests.
 
-The proxy continuously selects healthy backends, retries failures across regions when appropriate, and can promote long-running operations to asynchronous processing. Throughout the request lifecycle it records routing decisions, performance metrics, and usage data for observability and governance. Azure Container Apps independently scales proxy capacity to match demand.
+When traffic hits, the proxy checks credentials, drops junk requests, and lines up priority work before anything reaches an expensive model. The proxy then steps in to enforce your budget and rate rules—absorbing sudden spikes, blocking runaway usage, or failing over to another model if an upstream provider chokes. You get responses back immediately or via asynchronous notification if they are taking too long. You get full traces and exact token costs attached so you’re never guessing what happened or what it cost.
 
-Requests that run longer than expected can be converted to background operations so callers are not required to keep HTTP connections open. Throughout the process, the proxy records routing decisions, performance metrics, and cost data for observability and governance.
+Under the hood, it keeps a constant pulse on backend health—failing over across regions when a region goes dark, and automatically shifting slow jobs to background processing so connections don't time out. Every routing choice, latency spike, and token spent gets logged for clean debugging and audit trails. And because it runs on Azure Container Apps, capacity scales up and down automatically with your traffic.
 
-Azure Container Apps independently scales the proxy up and down to match demand.
 
-<img width="1308" height="534" alt="image" src="https://github.com/user-attachments/assets/60b20f0c-cee1-44b7-8f6a-b97d84f590bf" />
+<img width="1308" height="534" alt="image" src="../assets/concepts/arch.png" />
 
 ---
 ## Quick Topics
 
 <table>
 <tr>
-<td width="33%" valign="top">
+<td colspan="3" width="100%" valign="top">
 
 ### The User Profile
 
-The proxy loads **user profiles** from CosmosDB and, at receive time, enriches each incoming request with its matching profile data, mapped to key-value settings. The **priority** setting controls processing order, while other settings can override the requested **model** or report **metrics**. Additional fields can validate, map, or clean up the request, and drive further routing and policy decisions in both the proxy and APIM. When no profile matches, the proxy falls back to a default priority.
+When user profiles are enabled, the proxy uses the caller's profile to set the request's priority level and Tokenomics tier (Standard, Privileged, or Premium) before queueing. Shared or inline rules can also shape model selection, validation, downstream APIM policies, and async eligibility. Unknown profile IDs can return 403, and API key or OAuth authentication can be required upfront.
+
+For example, you can override the requested model for a pilot group of users while everyone else stays on the existing model—running a controlled rollout or A/B test without changing application code. Another example places specific user into a Premium Tokenomics tier with a higher budget, or assign a high-volume team to a tier with higher token limits.
 
 [See the FAQ →](../faq/user-profiles.md)
+
+</td>
+</tr>
+<tr>
+<td width="33%" valign="top">
+
+### Token budget and quota
+
+Every request passing through the proxy is checked against token quotas and USD budgets across input, cached-input, and output tokens. You can set hourly, daily, and monthly limits—and choose what happens when a limit is hit—for Standard, Privileged, and Premium workloads, including rejecting requests, waiting for reset, throttling, lowering priority, changing or downgrading the model, or bypassing limits. Metrics are recorded through the metrics server at the user level by default, or customized to any user-profile field or field combination.
+
+For example, if a matched user profile marks a caller as Privileged and their hourly token quota is exceeded under a model-downgrade policy, a gpt-6 request is rewritten to the next configured lower model, such as gpt-4o. 
+
+[Learn about Tokenomics →](tokenomics_scenario.md)
 
 </td>
 <td width="33%" valign="top">
@@ -44,9 +58,9 @@ Rule of thumb:
 
 ### Backend Selection & Failover
 
-The proxy builds on top of **APIM** as a cross-region load balancer: it tries each configured backend host in turn — APIM instances and direct endpoints alike — retrying across backends and regions until a request succeeds or its TTL expires. APIM keeps running independently underneath, adding its own extensive governance — routing, compliance, and more — via its policy engine.
+The proxy load-balances across regional APIM gateways and direct model endpoints. Named routes preserve your configured failover order—such as trying a primary region before a backup—among eligible backends. Other requests are filtered by path and priority, then distributed using round-robin, random, priority groups, probe latency, or observed response-header latency (TTFB).
 
-Because **direct** backends skip active probing, no latency data is available for them, so they rely on path-based routing combined with `random` or `roundrobin` load balancing.
+Circuit-breaker checks protect every backend call. Probe-latency routing uses active health measurements, while TTFB routing measures actual request responses—making it ideal when health probes aren't configured. On retryable errors, the proxy works through eligible backends while skipping open circuits, bounded by your traversal mode, attempt limit, and request TTL. When APIM is in the path, it independently enforces its configured rate limits, content inspection, and policies.
 
 [See the FAQ →](../faq/apim-backend-routing.md)
 

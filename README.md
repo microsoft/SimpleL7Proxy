@@ -1,6 +1,12 @@
 # SimpleL7Proxy
 
-Depending on whether you are serving live users, high-priority business workflows, or low-priority background jobs, you will likely want control over when, where, and how your traffic is fulfilled. AI backends can throttle, regions can become constrained, and models eventually reach the end of their lifecycle. These are some of the reasons teams place a proxy in front of their AI services. The questions below are the ones most teams ask when deciding whether this approach fits their architecture.  After deployment, you'll also want to have visibility on usage. 
+AI backends are unlike other internet services: 429's are normal, unstable regions are expected, costs can quickly overrun budgets, models eventually reach end of life status, poorly coded applications can trigger cascading failures, etc.. The list is never ending.
+
+Depending on whether you are serving live users, high-priority business workflows, or low-priority background jobs, you will need visibility and control over when, where, and how your traffic is fulfilled. 
+
+You can account for this by either build custom logic in **every** application or you can build into your infrastructure by using the **SimpleL7Proxy**.  
+
+The questions below are the ones most teams ask when deciding whether the **SimpleL7Proxy** fits their architecture. 
 
 <table><tr>
 <td style="border: thin white line"><a href="https://www.youtube.com/watch?v=sHvhYOcZa7o"><img src="docs/img/SimpleL7Proxy.png" alt="Watch the video" width="480"></a></td>
