@@ -135,6 +135,13 @@ public sealed class UsageStreamProcessorTests
         Assert.AreEqual(35, usage.OutputTokens);
         Assert.AreEqual(3, usage.CachedTokens);
         Assert.AreEqual("True", stats["Usage.Available"]);
+        var modelUsage = LLMHandler.PopulateUsage("claude-sonnet-4-5", stats);
+        Assert.IsTrue(modelUsage.UsageAvailable);
+        Assert.AreEqual(UsageProvider.Anthropic, modelUsage.Provider);
+        Assert.AreEqual(17, modelUsage.InputTokens);
+        Assert.AreEqual(35, modelUsage.OutputTokens);
+        Assert.AreEqual(3, modelUsage.CachedTokens);
+        Assert.AreEqual(4, modelUsage.CacheCreationTokens);
     }
 
     [TestMethod]
@@ -226,26 +233,33 @@ public sealed class UsageStreamProcessorTests
     }
 
     [TestMethod]
-    [DataRow(-1, false)]
-    [DataRow(11, false)]
-    [DataRow(2, true)]
-    public void ResponsesUsage_InvalidCacheCannotFallBackToAnotherProvider(int cachedTokens, bool available)
+    [DataRow(-1L, false)]
+    [DataRow(11L, false)]
+    [DataRow(2147483648L, false)]
+    [DataRow(2L, true)]
+    public void ResponsesUsage_InvalidCacheCannotFallBackToAnotherProvider(long cachedTokens, bool available)
     {
         var fields = new Dictionary<string, string> {
             ["Usage.Input_Tokens"] = "10",
             ["Usage.Output_Tokens"] = "2",
             ["Usage.Input_Tokens_Details.Cached_Tokens"] = cachedTokens.ToString(System.Globalization.CultureInfo.InvariantCulture)
         };
-        foreach (var model in new[] { "gpt-4o", "gemini-2.5-pro", "unknown-model" })
+        foreach (var (model, provider) in new[] {
+            ("gpt-4o", UsageProvider.OpenAI),
+            ("gemini-2.5-pro", UsageProvider.OpenAI),
+            ("unknown-model", UsageProvider.OpenAI),
+            ("claude-sonnet-4-5", UsageProvider.Anthropic),
+            ("decision-1", UsageProvider.SystemOne)
+        })
         {
             var usage = LLMHandler.PopulateUsage(model, fields);
             Assert.AreEqual(available, usage.UsageAvailable, model);
             if (available)
             {
-                Assert.AreEqual(UsageProvider.OpenAI, usage.Provider, model);
+                Assert.AreEqual(provider, usage.Provider, model);
                 Assert.AreEqual(10, usage.InputTokens, model);
                 Assert.AreEqual(2, usage.OutputTokens, model);
-                Assert.AreEqual(cachedTokens, usage.CachedTokens, model);
+                Assert.AreEqual(provider == UsageProvider.OpenAI ? cachedTokens : 0L, (long)usage.CachedTokens, model);
             }
         }
     }
