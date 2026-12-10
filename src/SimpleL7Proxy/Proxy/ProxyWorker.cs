@@ -457,6 +457,8 @@ public class ProxyWorker : IConfigChangeSubscriber
             }
 
             DateTime proxyStartDate = DateTime.UtcNow;
+            request.EventData.ExportRoute = namedRoute?.Name ?? host.Config.ConfigKey;
+            if (request.TokenomicsSummary is { } summary) summary.ExportRoute = request.EventData.ExportRoute;
 
             // track the number of attempts
             request.BackendAttempts++;
@@ -473,6 +475,7 @@ public class ProxyWorker : IConfigChangeSubscriber
             requestAttempt = new ProxyEvent(request.EventData)
             {
                 Type = EventType.BackendRequest,
+                ExportBackendKey = host.Config.ConfigKey,
                 ParentId = request.ParentId,
                 MID = $"{request.MID}-{request.LifetimeBackendAttempts}",
                 Method = request.Method,
@@ -1198,6 +1201,7 @@ public class ProxyWorker : IConfigChangeSubscriber
             authorized = snapshot.ResolveAuthorizedHosts(request, requireBinding, out routeMatch, out modifiedPath);
         else
             routeMatch = snapshot.MatchRoute(request.Path);
+        request.EventData.ExportRoute = routeMatch?.Route.Name;
         var usesPriorityRouting = routeMatch != null ||
             snapshot.Hosts.Any(host =>
                 host.Config.PriorityGroup != 1 || host.Config.AcceptablePriorities.Count > 0);

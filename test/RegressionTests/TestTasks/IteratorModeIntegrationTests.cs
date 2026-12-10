@@ -119,7 +119,7 @@ public sealed partial class PolicyScenarioIntegrationTests
                     client,
                     eventLogPath,
                     testCase,
-                    backendUrls,
+                    ["Host_iterator_a", "Host_iterator_b", "Host_iterator_c"],
                     timeout);
                 TestContext.WriteLine(
                     $"{testCase.Name}: attempts={result.Count}, " +
@@ -228,7 +228,7 @@ public sealed partial class PolicyScenarioIntegrationTests
                     HttpStatusCode.InternalServerError,
                     "\"Attempt-3\"",
                     "/route/500error"),
-                backendUrls,
+                ["Host_iterator_a", "Host_iterator_b", "Host_iterator_c"],
                 timeout);
 
             await RunIteratorCaseAsync(
@@ -241,7 +241,7 @@ public sealed partial class PolicyScenarioIntegrationTests
                     HttpStatusCode.PreconditionFailed,
                     "Maximum backend attempts reached (5).",
                     "/route/500error"),
-                backendUrls,
+                ["Host_iterator_a", "Host_iterator_b", "Host_iterator_c"],
                 timeout);
         }
         finally
@@ -391,7 +391,7 @@ public sealed partial class PolicyScenarioIntegrationTests
                         continue;
                     }
 
-                    var backendHost = GetProperty(root, "Backend-Host");
+                    var backendHost = GetProperty(root, "BackendKey");
                     if (!string.IsNullOrWhiteSpace(backendHost))
                     {
                         backendCounts[backendHost] = backendCounts.GetValueOrDefault(backendHost) + 1;
@@ -403,11 +403,8 @@ public sealed partial class PolicyScenarioIntegrationTests
                 }
             }
 
-            var slowBackendHost = $"http://127.0.0.1:{backendPorts[0]}";
-            var fastBackendHostCount = backendPorts
-                .Skip(1)
-                .Select(port => $"http://127.0.0.1:{port}")
-                .Sum(host => backendCounts.GetValueOrDefault(host));
+            const string slowBackendHost = "Host_iterator_a";
+            var fastBackendHostCount = backendCounts.GetValueOrDefault("Host_iterator_b") + backendCounts.GetValueOrDefault("Host_iterator_c");
             var slowBackendCount = backendCounts.GetValueOrDefault(slowBackendHost);
 
             Assert.IsTrue(
@@ -437,7 +434,7 @@ public sealed partial class PolicyScenarioIntegrationTests
         HttpClient client,
         string eventLogPath,
         IteratorCase testCase,
-        IReadOnlyList<string> backendUrls,
+        IReadOnlyList<string> backendKeys,
         TimeSpan timeout)
     {
         using var request = new HttpRequestMessage(
@@ -474,7 +471,7 @@ public sealed partial class PolicyScenarioIntegrationTests
 
         var attempts = await WaitForIteratorAttemptsAsync(
             eventLogPath,
-            requestMid!,
+            ExportedId(requestMid!),
             testCase.ExpectedAttempts,
             timeout);
 
@@ -484,16 +481,16 @@ public sealed partial class PolicyScenarioIntegrationTests
             attempts.Select(attempt => attempt.Attempt).ToArray(),
             $"{testCase.Name}: attempt numbers");
 
-        var firstPass = attempts.Take(backendUrls.Count).Select(attempt => attempt.BackendHost).ToArray();
+        var firstPass = attempts.Take(backendKeys.Count).Select(attempt => attempt.BackendHost).ToArray();
         CollectionAssert.AreEquivalent(
-            backendUrls.ToArray(),
+            backendKeys.ToArray(),
             firstPass,
             $"{testCase.Name}: first pass must use all three stream servers once");
 
-        for (int index = backendUrls.Count; index < attempts.Count; index++)
+        for (int index = backendKeys.Count; index < attempts.Count; index++)
         {
             Assert.AreEqual(
-                firstPass[index % backendUrls.Count],
+                firstPass[index % backendKeys.Count],
                 attempts[index].BackendHost,
                 $"{testCase.Name}: shared iterator must continue its circular backend order");
         }
@@ -606,15 +603,14 @@ public sealed partial class PolicyScenarioIntegrationTests
                     using var document = JsonDocument.Parse(line);
                     var root = document.RootElement;
                     var type = GetProperty(root, "Type");
-                    var mid = GetProperty(root, "MID");
                     if (!string.Equals(type, "S7P-BackendRequest", StringComparison.Ordinal) ||
-                        mid?.StartsWith(requestMid + "-", StringComparison.Ordinal) != true ||
+                        GetProperty(root, "ParentId") != requestMid ||
                         !int.TryParse(GetProperty(root, "Attempt"), NumberStyles.None, CultureInfo.InvariantCulture, out var attempt))
                     {
                         continue;
                     }
 
-                    var backendHost = GetProperty(root, "Backend-Host");
+                    var backendHost = GetProperty(root, "BackendKey");
                     if (!string.IsNullOrWhiteSpace(backendHost))
                     {
                         attempts.Add(new IteratorBackendAttempt(attempt, backendHost));

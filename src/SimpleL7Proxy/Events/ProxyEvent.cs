@@ -60,6 +60,12 @@ namespace SimpleL7Proxy.Events
     private static IOptions<ProxyConfig> _options = null!;
     private static IEventClient? _eventClient;
     private static TelemetryClient? _telemetryClient;
+    private static EventExportPolicy _exportPolicy = new();
+    private static bool _localEventDebug;
+    internal Guid? ExportCaller { get; set; }
+    internal Guid? ExportSubject { get; set; }
+    internal string? ExportRoute { get; set; }
+    internal string? ExportBackendKey { get; set; }
 
     /// <summary>
     /// Exposes the options for <see cref="ProxyEventInitializer"/> to read during config refresh.
@@ -96,25 +102,14 @@ namespace SimpleL7Proxy.Events
       TelemetryClient? telemetryClient = null)
     {
       _options = backendOptions ?? throw new ArgumentNullException(nameof(backendOptions));
+      _exportPolicy = new(backendOptions.Value);
+      _localEventDebug = backendOptions.Value.LocalEventDebug && !Console.IsOutputRedirected && !Console.IsErrorRedirected &&
+        string.Equals(Environment.GetEnvironmentVariable("DOTNET_ENVIRONMENT"), "Development", StringComparison.OrdinalIgnoreCase);
       _eventClient = eventClient ?? throw new ArgumentNullException(nameof(eventClient));
       _telemetryClient = telemetryClient; // null when APPINSIGHTS_CONNECTIONSTRING is not set
 
       // Set default parameters that should be included with every event (frozen = immutable + optimized reads)
       DefaultParams = commonEventData?.DefaultEventData() ?? DefaultParams;
-    }
-
-    /// <summary>
-    /// Stamps Ver, Revision, ContainerApp, Status, Method into any properties dictionary.
-    /// </summary>
-    private void AddDefaultProperties(IDictionary<string, string> properties)
-    {
-      foreach (var kvp in DefaultParams)
-      {
-        properties[kvp.Key] = kvp.Value;
-      }
-
-      properties["Status"] = ((int)Status).ToString();
-      properties["Method"] = Method ?? "GET";
     }
 
     public ProxyEvent() : base(1, 13, StringComparer.OrdinalIgnoreCase)
@@ -131,6 +126,10 @@ namespace SimpleL7Proxy.Events
     public void Reset()
     {
       Clear();
+      ExportCaller = null;
+      ExportSubject = null;
+      ExportRoute = null;
+      ExportBackendKey = null;
       Type = EventType.Console;
       Status = 0;
       Uri = LOCALHOSTURI;
@@ -146,6 +145,9 @@ namespace SimpleL7Proxy.Events
     {
       if (other == null) throw new ArgumentNullException(nameof(other));
       Type = other.Type;
+      ExportCaller = other.ExportCaller;
+      ExportSubject = other.ExportSubject;
+      ExportRoute = other.ExportRoute;
       Status = other.Status;
       Uri = other.Uri;
       MID = other.MID;
@@ -165,6 +167,8 @@ namespace SimpleL7Proxy.Events
         bool logToConsole     = ConAttr.IsEnabled(Type);
         bool logToEventClient = EventAttr.IsEnabled(Type);
         bool logToAI          = AIAttr.IsEnabled(Type);
+        if (!logToConsole && !logToEventClient && !logToAI) return;
+        var metadata = _exportPolicy.Project(this);
 
         // Determine AI telemetry shape based on event type
         if (logToAI && _telemetryClient is not null)
@@ -173,12 +177,12 @@ namespace SimpleL7Proxy.Events
           {
             case EventType.BackendRequest:
             case EventType.Poller:
-              TrackDependancy();
+              metadata.TrackDependancy();
               break;
 
             case EventType.Exception:
             case EventType.ServerError:
-              TrackException();
+              metadata.TrackException();
               break;
 
             case EventType.ProxyError:
@@ -187,22 +191,18 @@ namespace SimpleL7Proxy.Events
             case EventType.ProxyRequestRequeued:
             case EventType.Tokenomics:
             case EventType.Probe:
-              TrackRequest();
+              metadata.TrackRequest();
               break;
 
             default:
-              TrackEvent();
+              metadata.TrackEvent();
               break;
           }
         }
 
         if (logToEventClient && _eventClient is not null)
         {
-          Dictionary<string, string> eventParams = new Dictionary<string, string>(DefaultParams, StringComparer.OrdinalIgnoreCase);
-          eventParams["Type"] = "S7P-" + Type.ToString();
-          eventParams["MID"] = MID ?? "N/A";
-          AddDefaultProperties(eventParams);
-          _eventClient.SendData(ConvertToJson(this, eventParams));
+          _eventClient.SendData(ConvertToJson(metadata));
         }
 
         if (logToConsole)
@@ -217,13 +217,13 @@ namespace SimpleL7Proxy.Events
               // Console.WriteLine("Sending event data to the console .. type: " + Type);
               // break;
 
-              foreach (var kvp in this)
+              foreach (var kvp in _localEventDebug ? this : metadata)
               {
                 sb.Append($"{kvp.Key}: {kvp.Value} ");
               }
               Console.WriteLine($"[{Type}]: {sb} ");
 
-              if ( Type == EventType.Exception && Exception != null )
+              if (_localEventDebug && Type == EventType.Exception && Exception != null)
               {
                 Console.WriteLine($"Exception: {Exception.Message}"); 
                 Console.WriteLine($"Inner Exception: {Exception.InnerException?.Message}");
@@ -235,7 +235,7 @@ namespace SimpleL7Proxy.Events
       }
       catch (Exception ex)
       {
-        Console.Error.WriteLine($"Error sending telemetry: {ex.Message}");
+        Console.Error.WriteLine($"Error sending telemetry ({ex.GetType().Name}).");
       }
     }
 
@@ -285,15 +285,9 @@ namespace SimpleL7Proxy.Events
         }
       }
 
-      // Set operation context if available
-      if (!string.IsNullOrEmpty(MID))
-      {
-        eventTelemetry.Context.Operation.Id = MID;
-        if (!string.IsNullOrEmpty(ParentId))
-        {
-          eventTelemetry.Context.Operation.ParentId = ParentId;
-        }
-      }
+      // Leaving the operation unset lets the SDK copy arbitrary ambient Activity baggage.
+      eventTelemetry.Context.Operation.Id = MID ?? Guid.NewGuid().ToString("N");
+      eventTelemetry.Context.Operation.ParentId = ParentId;
 
       // Add all properties except MID and ParentId (which go in the operation context)
       foreach (var kvp in this)
@@ -305,9 +299,6 @@ namespace SimpleL7Proxy.Events
         }
       }
 
-      // Stamp defaults directly into telemetry (not into this ProxyEvent)
-      AddDefaultProperties(eventTelemetry.Properties);
-
       _telemetryClient?.TrackEvent(eventTelemetry);
     }
 
@@ -316,10 +307,9 @@ namespace SimpleL7Proxy.Events
       // Create a dependency telemetry instance
       var dependencyTelemetry = new DependencyTelemetry
       {
-        Name = Method + " " + Uri.Segments[^1],
-        Data = Uri.ToString(),
+        Name = Method + " " + this.GetValueOrDefault("MatchedRoute", Type.ToString()),
         Type = "HTTP", // Can be HTTP, SQL, Azure blob, etc.
-        Target = Uri.Host,
+        Target = this.GetValueOrDefault("MatchedRoute"),
         Duration = Duration,
         Success = (int)Status >= 200 && (int)Status < 400,
         ResultCode = ((int)Status).ToString()
@@ -328,7 +318,7 @@ namespace SimpleL7Proxy.Events
       // Set the timestamp
       dependencyTelemetry.Timestamp = DateTimeOffset.UtcNow.Subtract(Duration);
       dependencyTelemetry.Id = MID;
-      AddDefaultProperties(dependencyTelemetry.Properties);
+      dependencyTelemetry.Properties["CustomTracked"] = "true";
 
       // Add custom properties
       foreach (var kvp in this)
@@ -336,12 +326,8 @@ namespace SimpleL7Proxy.Events
         dependencyTelemetry.Properties[kvp.Key] = kvp.Value;
       }
 
-      // Add context if available
-      if (!string.IsNullOrEmpty(MID))
-      {
-        dependencyTelemetry.Context.Operation.Id = MID;
-        dependencyTelemetry.Context.Operation.ParentId = ParentId;
-      }
+      dependencyTelemetry.Context.Operation.Id = MID ?? Guid.NewGuid().ToString("N");
+      dependencyTelemetry.Context.Operation.ParentId = ParentId;
 
       _telemetryClient?.TrackDependency(dependencyTelemetry);
     }
@@ -354,9 +340,8 @@ namespace SimpleL7Proxy.Events
       var success = (int)Status >= 200 && (int)Status < 400;
       var requestTelemetry = new RequestTelemetry
       {
-        Name = Method + " " + Uri.Segments[^1],
-        Url = Uri,
-        ResponseCode = Status.ToString(),
+        Name = Method + " " + this.GetValueOrDefault("MatchedRoute", Type.ToString()),
+        ResponseCode = this["Status"],
         Success = success,
         Id = requestId, // Set a consistent ID to help identify duplicates
         Timestamp = DateTimeOffset.UtcNow.Subtract(Duration)
@@ -369,7 +354,6 @@ namespace SimpleL7Proxy.Events
 
       // Add a special flag to mark this as our custom telemetry
       requestTelemetry.Properties["CustomTracked"] = "true";
-      AddDefaultProperties(requestTelemetry.Properties);
 
       foreach (var kvp in this)
       {
@@ -381,18 +365,11 @@ namespace SimpleL7Proxy.Events
 
     private void TrackException()
     {
-      this["ExceptionType"] = Exception?.GetType().ToString() ?? "Unknown";
-      if (Exception is not null)
-      {
-        this["Message"] = Exception.Message;
-      }
-      else if (!ContainsKey("Message"))
-      {
-        this["Message"] = "No exception message";
-      }
-      AddDefaultProperties(this);
-
-      _telemetryClient?.TrackException(Exception, this.ToDictionary());
+      var telemetry = new ExceptionTelemetry(new Exception(this["ErrorClass"]));
+      telemetry.Context.Operation.Id = MID ?? Guid.NewGuid().ToString("N");
+      telemetry.Context.Operation.ParentId = ParentId;
+      foreach (var (key, value) in this) telemetry.Properties[key] = value;
+      _telemetryClient?.TrackException(telemetry);
     }
 
     // private void TrackAvailability()
@@ -436,8 +413,7 @@ namespace SimpleL7Proxy.Events
         // Log the data to the console
         if (!string.IsNullOrEmpty(data) && ConAttr.IsEnabled(EventType.Console))
         {
-          Console.WriteLine(data);
-          this["Message"] = data;
+          Console.WriteLine(_localEventDebug ? data : "[Console]");
         }
 
         Type = EventType.Console;
@@ -445,13 +421,13 @@ namespace SimpleL7Proxy.Events
         // Only send to event client if this event type is enabled for it
         if (EventAttr.Console)
         {
-          _eventClient?.SendData(ConvertToJson(this));
+          _eventClient?.SendData(ConvertToJson(_exportPolicy.Project(this)));
         }
       }
       catch (Exception ex)
       {
         // Handle any exceptions that occur during logging
-        Console.WriteLine($"Error writing output: {ex.Message}");
+        Console.WriteLine($"Error writing output ({ex.GetType().Name}).");
       }
     }
 
@@ -463,21 +439,18 @@ namespace SimpleL7Proxy.Events
         // Log the data to the console
         if (!string.IsNullOrEmpty(data))
         {
-          Console.Error.WriteLine(data);
-          this["Message"] = data;
+          Console.Error.WriteLine(_localEventDebug ? data : "[Console-Error]");
         }
 
-        if (!TryGetValue("Type", out var typeValue))
-        {
-          this["Type"] = "S7P-Console-Error";
-        }
-
-        _eventClient?.SendData(ConvertToJson(this));
+        var metadata = _exportPolicy.Project(this);
+        metadata["Type"] = "S7P-Console-Error";
+        metadata["ErrorClass"] = "Error";
+        _eventClient?.SendData(ConvertToJson(metadata));
       }
       catch (Exception ex)
       {
         // Handle any exceptions that occur during logging
-        Console.Error.WriteLine($"Error writing output: {ex.Message}");
+        Console.Error.WriteLine($"Error writing output ({ex.GetType().Name}).");
       }
     }
 

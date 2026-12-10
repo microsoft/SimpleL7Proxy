@@ -408,6 +408,7 @@ public class Server : BackgroundService, IConfigChangeSubscriber
                     }
 
                     ed = rd.EventData;
+                    ed.ExportRoute = _backends.MatchRoute(rd.Path)?.Route.Name;
                     ed["Date"] = DateTime.UtcNow.ToString("o");
                     ed.Uri = rd.Context!.Request.Url!;
                     ed.Method = rd.Method ?? "N/A";
@@ -981,6 +982,8 @@ public class Server : BackgroundService, IConfigChangeSubscriber
     {
         var appid = string.Empty;
         request.ValidatedCallerAppId = null;
+        request.EventData.ExportCaller = null;
+        request.EventData.ExportSubject = null;
 
         if (string.IsNullOrWhiteSpace(token))
         {
@@ -1027,8 +1030,12 @@ public class Server : BackgroundService, IConfigChangeSubscriber
 
             request.ValidatedCallerAppId = appid.Length == 36 && Guid.TryParseExact(appid, "D", out var caller)
                 ? caller : Guid.Empty;
-            if (request.ValidatedCallerAppId != Guid.Empty)
+            if (request.ValidatedCallerAppId != Guid.Empty) {
                 request.EventData["ValidatedCallerAppId"] = request.ValidatedCallerAppId.Value.ToString("D");
+                request.EventData.ExportCaller = request.ValidatedCallerAppId;
+                if (Guid.TryParseExact(claimMap.GetValueOrDefault("oid"), "D", out var subject))
+                    request.EventData.ExportSubject = subject;
+            }
             return (true, message, appid);
         }
         catch (Exception ex)

@@ -226,6 +226,8 @@ public sealed partial class PolicyScenarioIntegrationTests : IRegressionTestMeta
                 "application/json")
         };
         request.Headers.TryAddWithoutValidation("S7PPriorityKey", scenario.PriorityKey);
+        var parent = Guid.NewGuid().ToString("N");
+        request.Headers.Add("ParentId", parent);
         request.Headers.TryAddWithoutValidation("S7PDEBUG", "true");
         if (scenario.TtlSeconds is > 0)
         {
@@ -253,8 +255,7 @@ public sealed partial class PolicyScenarioIntegrationTests : IRegressionTestMeta
 
         await Task.Delay(EventFlushMilliseconds);
 
-        var s7pId = FindHeader(responseHeaders, "S7P-ID") ?? FindHeader(responseHeaders, "x-MID");
-        var events = ReadEvents(suiteEventLogPath, s7pId, scenario.Name);
+        var events = ReadEvents(suiteEventLogPath, ExportedId(parent));
         await File.WriteAllLinesAsync(
             eventLogPath,
             events.Select(proxyEvent => proxyEvent.GetRawText()),
@@ -410,10 +411,10 @@ public sealed partial class PolicyScenarioIntegrationTests : IRegressionTestMeta
         return headers;
     }
 
-    private static IReadOnlyList<JsonElement> ReadEvents(
-        string eventLogPath,
-        string? s7pId,
-        string scenarioName)
+    private static string ExportedId(string id) =>
+        Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(id)))[..32];
+
+    private static IReadOnlyList<JsonElement> ReadEvents(string eventLogPath, string parent)
     {
         if (!File.Exists(eventLogPath))
         {
@@ -432,15 +433,7 @@ public sealed partial class PolicyScenarioIntegrationTests : IRegressionTestMeta
             {
                 using var document = JsonDocument.Parse(line);
                 var root = document.RootElement;
-                var mid = GetProperty(root, "MID");
-                var eventS7pId = GetProperty(root, "S7P-ID");
-                var path = GetProperty(root, "Path");
-                var matchesId = !string.IsNullOrWhiteSpace(s7pId) &&
-                    (string.Equals(eventS7pId, s7pId, StringComparison.OrdinalIgnoreCase) ||
-                     string.Equals(mid, s7pId, StringComparison.OrdinalIgnoreCase) ||
-                     mid?.StartsWith(s7pId + "-", StringComparison.OrdinalIgnoreCase) == true);
-                var matchesPath = path?.Contains(scenarioName, StringComparison.OrdinalIgnoreCase) == true;
-                if (matchesId || matchesPath)
+                if (GetProperty(root, "ParentId") == parent)
                 {
                     events.Add(root.Clone());
                 }

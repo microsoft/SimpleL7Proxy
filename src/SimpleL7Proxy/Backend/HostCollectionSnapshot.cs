@@ -150,6 +150,7 @@ public sealed class HostCollectionSnapshot
     else
       request.EventData.TryRemove("ValidatedCallerAppId", out _);
     request.EventData["MatchedRoute"] = route?.Name ?? "(unmatched)";
+    request.EventData.ExportRoute = route?.Name;
 
     if (!IsUnambiguousPath(request.Path) ||
         (request.Context?.Request.RawUrl is string raw && !IsUnambiguousPath(raw)))
@@ -174,8 +175,10 @@ public sealed class HostCollectionSnapshot
     else
     {
       candidates = IteratorFactory.ResolveHosts(this, request.Path, Constants.AnyPriority, out modifiedPath, protectedRouting: true);
-      if (candidates.Count > 0)
+      if (candidates.Count > 0) {
         request.EventData["MatchedRoute"] = candidates[0].Config.ConfigKey;
+        request.EventData.ExportRoute = candidates[0].Config.ConfigKey;
+      }
     }
 
     var count = candidates.Count;

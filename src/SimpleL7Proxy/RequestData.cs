@@ -246,7 +246,17 @@ public class RequestData : IDisposable, IAsyncDisposable
 
     // Tokenomics related
     public bool ModelReplacementAllowed { get; set; }   
-    public TokenomicsSummaryEvent? TokenomicsSummary { get; set; }
+    public TokenomicsSummaryEvent? TokenomicsSummary {
+        get;
+        set {
+            field = value;
+            if (value is not null) {
+                value.ExportCaller = EventData.ExportCaller;
+                value.ExportSubject = EventData.ExportSubject;
+                value.ExportRoute = EventData.ExportRoute;
+            }
+        }
+    }
     public int EvaluationSequence { get; set; } = 0;   
     public string EffectiveModel { get; set; } = "";
     public LLMApiEnum EffectiveAPIName { get; set; } = LLMApiEnum.Unknown;
@@ -341,6 +351,9 @@ public class RequestData : IDisposable, IAsyncDisposable
     public void Populate(string id, Guid guid, string mid, string path, string method, DateTime enqueueTime, Dictionary<string, string> headers)
     {
         ValidatedCallerAppId = null;
+        EventData.ExportCaller = null;
+        EventData.ExportSubject = null;
+        EventData.ExportRoute = null;
         Path = path;
         Timestamp = enqueueTime;
         EnqueueTime = enqueueTime;
