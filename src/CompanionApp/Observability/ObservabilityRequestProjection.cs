@@ -401,7 +401,8 @@ public sealed class ObservabilityRequestProjection
             else
             {
                 var requestPath = ExtractPathFromHeaders(item.RequestHeadersText);
-                if (!string.IsNullOrWhiteSpace(requestPath)
+                // Route labels (MatchedRoute fallback) are not URL paths and must not alter the backend URL.
+                if (requestPath.StartsWith('/')
                     && !string.Equals(requestPath, "/", StringComparison.Ordinal)
                     && !string.IsNullOrWhiteSpace(targetUrl)
                     && !string.Equals(targetUrl, "-", StringComparison.Ordinal))
@@ -686,18 +687,15 @@ public sealed class ObservabilityRequestProjection
             .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .FirstOrDefault();
 
-        if (string.IsNullOrWhiteSpace(firstLine))
+        var firstSpace = firstLine?.IndexOf(' ') ?? -1;
+        if (firstSpace > 0 && firstSpace < firstLine!.Length - 1)
         {
-            return "/";
+            return firstLine[(firstSpace + 1)..].Trim();
         }
 
-        var firstSpace = firstLine.IndexOf(' ');
-        if (firstSpace < 0 || firstSpace == firstLine.Length - 1)
-        {
-            return "/";
-        }
-
-        return firstLine[(firstSpace + 1)..].Trim();
+        // Enqueue-phase text from metadata-only events carries the route label but no raw path.
+        var matchedRoute = ExtractHeaderValue(requestHeaders, "MatchedRoute");
+        return string.IsNullOrWhiteSpace(matchedRoute) ? "/" : matchedRoute;
     }
 
     public static string? ExtractHeaderValue(string? headers, string headerName)
