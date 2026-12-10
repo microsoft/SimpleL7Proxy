@@ -208,6 +208,37 @@ public sealed class UsageStreamProcessorTests
         Assert.IsFalse(stats.ContainsKey("Usage.Total_Tokens"));
     }
 
+    [TestMethod]
+    [DataRow("\"usage\": {\"prompt_tokens\": 11, \"completion_tokens\": 7, \"total_tokens\": 18}", true)]
+    [DataRow("\"usage\": {\"prompt_tokens\": 11}", false)]
+    [DataRow("\"usage\": {\"completion_tokens\": 7}", false)]
+    [DataRow("\"usage\": {\"prompt_tokens\": null, \"completion_tokens\": 7}", false)]
+    [DataRow("\"usage\": {\"prompt_tokens\": 2147483648, \"completion_tokens\": 7}", false)]
+    [DataRow("\"object\": \"chat.completion\"", false)]
+    public async Task OpenAIProcessor_ForwardsOnlyCountersPresentOnTheWire(string tail, bool available)
+    {
+        var body = "{\"id\": \"chatcmpl-fixture\", \"choices\": [{\"index\": 0, \"message\": " +
+            "{\"role\": \"assistant\", \"content\": \"fixture-sentinel-response\"}}], " + tail + "}";
+        using var processor = new OpenAIProcessor();
+        var (_, stats) = await ProcessAsync(processor, body);
+        var usage = LLMHandler.PopulateUsage("gpt-4o", stats);
+
+        Assert.AreEqual(available, usage.UsageAvailable);
+        foreach (var counter in new[] { "prompt_tokens", "completion_tokens", "total_tokens" })
+        {
+            if (!tail.Contains($"\"{counter}\": "))
+            {
+                Assert.IsFalse(stats.ContainsKey("Usage." + counter), counter);
+            }
+        }
+        if (available)
+        {
+            Assert.AreEqual(11, usage.InputTokens);
+            Assert.AreEqual(7, usage.OutputTokens);
+            Assert.AreEqual(18, usage.TotalTokens);
+        }
+    }
+
     private static async Task<(string Output, Dictionary<string, string> Stats)> ProcessAsync(string responseBody)
     {
         using var processor = new TokenomicsProcessor();
