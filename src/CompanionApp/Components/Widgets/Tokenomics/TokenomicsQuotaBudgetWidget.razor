@@ -8,6 +8,10 @@
             <h2>Quota and Budget Utilization</h2>
             <p>Token usage and spend across your organization</p>
         </div>
+        @if (!string.IsNullOrEmpty(Snapshot.UsageCoverage))
+        {
+            <p role="status">@Snapshot.UsageCoverage</p>
+        }
         <div class="section-tabs" aria-label="Dashboard view">
             <button type="button" class="@(SelectedTab == "overview" ? "selected" : "")" @onclick="@(() => SelectTab("overview"))">Overview</button>
             <button type="button" class="@(SelectedTab == "tokens" ? "selected" : "")" @onclick="@(() => SelectTab("tokens"))">Tokens</button>
@@ -39,17 +43,27 @@
                         {
                             <div class="trend-day">
                                 <div class="bar-area">
+                                    @if (Snapshot.UnknownUsageBuckets.Contains(point.Date))
+                                    {
+                                        <span title="Unknown or partial usage">Unknown</span>
+                                    }
+                                    else
+                                    {
                                     <div class="trend-bar">
                                         <span class="bar-input" style="height: @((point.InputNet / Snapshot.TokenAxisMaximum * 100).ToString(System.Globalization.CultureInfo.InvariantCulture))%"></span>
                                         <span class="bar-cached" style="height: @((point.Cached / Snapshot.TokenAxisMaximum * 100).ToString(System.Globalization.CultureInfo.InvariantCulture))%"></span>
                                         <span class="bar-output" style="height: @((point.Output / Snapshot.TokenAxisMaximum * 100).ToString(System.Globalization.CultureInfo.InvariantCulture))%"></span>
                                     </div>
+                                    }
                                 </div>
                                 <span class="trend-date">@point.Date</span>
                             </div>
                         }
                         <svg class="trend-line" viewBox="0 0 800 160" preserveAspectRatio="none" aria-hidden="true">
-                            <polyline points="@string.Join(" ", Snapshot.SpendLine.Select(point => $"{point.X},{point.Y}"))" />
+                            @if (Snapshot.ConnectSpendPoints)
+                            {
+                                <polyline points="@string.Join(" ", Snapshot.SpendLine.Select(point => $"{point.X},{point.Y}"))" />
+                            }
                             @foreach (var point in Snapshot.SpendLine)
                             {
                                 <circle cx="@point.X" cy="@point.Y" r="3" />
@@ -126,10 +140,17 @@
                         {
                             <div class="trend-day">
                                 <div class="bar-area">
+                                    @if (Snapshot.UnknownUsageBuckets.Contains(point.Date))
+                                    {
+                                        <span title="Unknown or partial usage">Unknown</span>
+                                    }
+                                    else
+                                    {
                                     <div class="trend-bar">
                                         <span class="bar-input" style="height: @((point.InputNet / Snapshot.TokenAxisMaximum * 100).ToString(System.Globalization.CultureInfo.InvariantCulture))%"></span>
                                         <span class="bar-output" style="height: @((point.Output / Snapshot.TokenAxisMaximum * 100).ToString(System.Globalization.CultureInfo.InvariantCulture))%"></span>
                                     </div>
+                                    }
                                 </div>
                                 <span class="trend-date">@point.Date</span>
                             </div>
@@ -170,7 +191,10 @@
                             @if (!Snapshot.SpendLine.IsEmpty)
                             {
                                 <svg class="trend-line" viewBox="0 0 800 160" preserveAspectRatio="none" aria-hidden="true">
-                                    <polyline points="@string.Join(" ", Snapshot.SpendLine.Select(point => $"{point.X},{point.Y}"))" />
+                                    @if (Snapshot.ConnectSpendPoints)
+                                    {
+                                        <polyline points="@string.Join(" ", Snapshot.SpendLine.Select(point => $"{point.X},{point.Y}"))" />
+                                    }
                                     @foreach (var point in Snapshot.SpendLine)
                                     {
                                         <circle cx="@point.X" cy="@point.Y" r="3" />

@@ -70,7 +70,7 @@ public sealed record TokenomicsReplayOptions(string[] ApplicationArgs, string? F
                     && (!long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var tokens) || tokens < 0))
                     throw new FormatException($"{key} must be a nonnegative integer.");
             }
-            if (GetTokens(fields, "CachedTokens") > GetTokens(fields, "InputTokens"))
+            if (fields.ContainsKey("InputTokens") && GetTokens(fields, "CachedTokens") > GetTokens(fields, "InputTokens"))
                 throw new FormatException("CachedTokens must not exceed InputTokens.");
         }
         else if (!fields.TryGetValue("PolicyAction", out var action) || string.IsNullOrWhiteSpace(action))
@@ -83,4 +83,11 @@ public sealed record TokenomicsReplayOptions(string[] ApplicationArgs, string? F
 
     internal static long GetTokens(IReadOnlyDictionary<string, string> fields, string key) =>
         long.TryParse(fields.GetValueOrDefault(key), NumberStyles.None, CultureInfo.InvariantCulture, out var value) ? value : 0;
+
+    internal static bool HasCompleteUsage(IReadOnlyDictionary<string, string> fields) =>
+        (!fields.TryGetValue("UsageAvailable", out var flag) || bool.TryParse(flag, out var available) && available)
+        && long.TryParse(fields.GetValueOrDefault("InputTokens"), NumberStyles.None, CultureInfo.InvariantCulture, out var input)
+        && long.TryParse(fields.GetValueOrDefault("OutputTokens"), NumberStyles.None, CultureInfo.InvariantCulture, out _)
+        && (!fields.TryGetValue("CachedTokens", out var cached) ||
+            long.TryParse(cached, NumberStyles.None, CultureInfo.InvariantCulture, out var count) && count <= input);
 }
