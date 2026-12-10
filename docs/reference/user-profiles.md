@@ -233,9 +233,9 @@ export LogAllRequestHeaders=true
 export LogProbes=true
 ```
 
-Add debug header to requests:
+Use a bearer token for an application in [`DebugCallerAppIds`](headers-and-status-codes.md#request-headers-proxy-reads-these):
 ```bash
-curl -H "S7PDEBUG: true" -H "X-UserProfile: test-user" http://localhost:8000/api/test
+curl -H "Authorization: Bearer $TOKEN" -H "S7PDEBUG: true" -H "X-UserProfile: test-user" http://localhost:8000/api/test
 ```
 
 </details>

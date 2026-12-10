@@ -14,7 +14,7 @@ Distinguish proxy-generated, health-probe, and backend-derived `503` responses b
 
 ```bash
 curl -sS -D response.headers -o response.body \
-  -H "S7PDEBUG: true" http://<proxy-host>/<request-path>
+  http://<proxy-host>/<request-path>
 cat response.headers response.body
 ```
 

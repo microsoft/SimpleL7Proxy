@@ -60,7 +60,8 @@ After host attempts are exhausted, the proxy requeues if at least one backend re
 
 | Header | Description |
 |--------|-------------|
-| `S7PDEBUG` | Set to `true` to enable per-request debug tracing in logs |
+| `S7PDEBUG` | `true` requests local tracing **only after bearer authentication** and only if the signed `appid` or `azp` is in `DebugCallerAppIds` (comma-separated GUIDs; empty by default; `Cold:Profiles:Auth:DebugCallerAppIds` in App Configuration). Key-only, anonymous, and restored requests cannot opt in. |
+| `S7PDEBUGSTREAM`, `S7PDEBUGBODY` | Stream diagnostics require authorized `S7PDEBUG` plus `S7PDEBUGSTREAM: true`; body logging is not enabled. `DisallowedHeaders` takes precedence. None of the three debug headers is sent to a backend, including APIM. |
 | `S7PPriorityKey` | Looked up in `PriorityKeys`; matching entry sets the request priority from `PriorityValues`. Header name is configurable via `PriorityKeyHeader` |
 | `S7PTTL` | Time-to-live for the request (seconds). Expired requests return `412`. Default TTL is `DefaultTTLSecs` (300 s) |
 | `S7PTimeout` | Per-request timeout override (ms). Header name is configurable via `TimeoutHeader` |

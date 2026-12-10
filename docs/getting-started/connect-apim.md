@@ -71,7 +71,6 @@ curl -i http://localhost:8000/readiness
 curl -i "http://localhost:8000/openai/deployments/<deployment>/chat/completions?api-version=<api-version>" \
 	-H "Content-Type: application/json" \
 	-H "x-LLMModel: <model-name>" \
-	-H "S7PDEBUG: true" \
 	--data '{"messages":[{"role":"user","content":"Reply with OK"}]}'
 ```
 
@@ -79,7 +78,7 @@ curl -i "http://localhost:8000/openai/deployments/<deployment>/chat/completions?
 
 - **Probe:** Proxy logs contain `[Poller]` entries for `<probe-path>` with `Success: True`, followed by `_READY_`; `/readiness` returns `200 OK`.
 - **Authentication:** The probe and model request do not return `401 Unauthorized` or `403 Forbidden`. With managed identity, startup logs show token acquisition for the configured audience.
-- **Forwarding:** The model request returns the backend response, `BackendHost` identifies the APIM hostname, and the APIM `backendLog` response header ends with `CALL SUCCESSFUL`.
+- **Forwarding:** The model request returns the backend response and `BackendHost` identifies the APIM hostname. S7P does not forward debug headers to enable APIM tracing.
 
 ![Successful APIM probes](port-apim.png)
 

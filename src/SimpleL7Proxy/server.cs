@@ -506,7 +506,6 @@ public class Server : BackgroundService, IConfigChangeSubscriber
 
                             try
                             {
-                                rd.Debug = rd.Headers["S7PDEBUG"] != null && string.Equals(rd.Headers["S7PDEBUG"], "true", StringComparison.OrdinalIgnoreCase);
                                 string? authAppID = rd.Headers[_options.ValidateAuthAppIDHeader];
                                 var authValidator = _authValidator;
                                 var routing = _backends.RoutingSnapshot;
@@ -520,11 +519,6 @@ public class Server : BackgroundService, IConfigChangeSubscriber
                                     bool isBearer = incomingKey != null && incomingKey.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase);
                                     string message = string.Empty;
                                     var authMode = authValidator.ValidateAuthMode;
-
-                                    if (rd.Debug)
-                                    {
-                                        _logger.LogInformation($"[{rd.Guid}] Auth Length: {incomingKey?.Length ?? 0} isBearer: {isBearer}");
-                                    }
 
                                     if (incomingKey is null)
                                     {
@@ -562,33 +556,21 @@ public class Server : BackgroundService, IConfigChangeSubscriber
                                 if (protectedRouting)
                                     routing.ResolveAuthorizedHosts(rd, requireBinding, out _, out _);
 
-                                if (_options.ValidateAuthAppID)
+                                if (_options.ValidateAuthAppID && (string.IsNullOrEmpty(authAppID) || !_userProfile.IsAuthAppIDValid(authAppID)))
                                 {
-                                    if (!string.IsNullOrEmpty(authAppID) && _userProfile.IsAuthAppIDValid(authAppID))
-                                    {
-                                        if (rd.Debug)
-                                            _logger.LogInformation($"[{rd.Guid}] AuthAppID {authAppID} is valid.");
-                                    }
-                                    else
-                                    {
-                                        if (rd.Debug)
-                                            _logger.LogInformation("AuthAppID is invalid.");
-
-                                        throw new ProxyErrorException(
-                                            ProxyErrorException.ErrorType.DisallowedAppID,
-                                            HttpStatusCode.Forbidden,
-                                            "Invalid AuthAppID"
-                                        );
-                                    }
+                                    throw new ProxyErrorException(
+                                        ProxyErrorException.ErrorType.DisallowedAppID,
+                                        HttpStatusCode.Forbidden,
+                                        "Invalid AuthAppID"
+                                    );
                                 }
 
                                 // Remove any disallowed headers (FrozenSet for O(1) contains, but iterate to remove)
                                 foreach (var header in _disallowedHeaders)
                                 {
-                                    if (rd.Debug && !string.IsNullOrEmpty(rd.Headers.Get(header)))
-                                        _logger.LogInformation("Disallowed header {Header} removed from request.", header);
                                     rd.Headers.Remove(header);
                                 }
+                                rd.ApplyDebugPolicy(_options.DebugCallerAppIds);
 
                                 // Normalize path once: ensure non-empty and starts with '/'
                                 if (string.IsNullOrEmpty(rd.Path))

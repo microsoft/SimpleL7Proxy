@@ -312,7 +312,6 @@ public class ProxyWorker : IConfigChangeSubscriber
 
         List<Dictionary<string, string>> incompleteRequests = request.incompleteRequests;
 
-        // request.Debug = s_debug || (request.Headers["S7PDEBUG"] != null && string.Equals(request.Headers["S7PDEBUG"], "true", StringComparison.OrdinalIgnoreCase));
         HttpStatusCode lastStatusCode = HttpStatusCode.ServiceUnavailable;
         var requestSummary = request.EventData;
         int intCode = 0;
@@ -407,12 +406,6 @@ public class ProxyWorker : IConfigChangeSubscriber
 
                     bodyBytes = RequestTransformer.MergeModel(parseResult.SourceModel, request.EffectiveModel, parseResult);
                     request.ModelReplaced = request.EffectiveModel != request.OriginalModel;
-
-                    // if (request.Headers["S7PDEBUGBODY"] is { } debugBodyHeader && debugBodyHeader.Equals("true", StringComparison.OrdinalIgnoreCase))
-                    // {
-                    //     var bodyString = System.Text.Encoding.UTF8.GetString(bodyBytes.Span);
-                    //     _logger.LogInformation("[ValidateModel:{Guid}] Debug body: {BodyString}", request.Guid, bodyString);
-                    // }
                 }
             }
             catch (OutOfMemoryException oomEx)
@@ -551,13 +544,6 @@ public class ProxyWorker : IConfigChangeSubscriber
                     if (protectedRouting && !string.IsNullOrEmpty(_options.ValidateAuthAppIDHeader))
                         proxyRequest.Headers.Remove(_options.ValidateAuthAppIDHeader);
 
-                    // add S7PDEBUG back in if it was requested
-                    if ( request.Debug)
-                    {
-                        proxyRequest.Headers.Remove("S7PDEBUG");
-                        proxyRequest.Headers.Add("S7PDEBUG", "True");
-                    }
-
                     var contentType = request.Context?.Request.ContentType ?? "application/json";
                     if (!MediaTypeHeaderValue.TryParse(contentType, out var req_mediaType))
                     {
@@ -589,16 +575,7 @@ public class ProxyWorker : IConfigChangeSubscriber
                             break;
                     }
 
-                    // Log request headers if debugging is enabled
-                    if (request.Debug)
-                    {
-                        _logger.LogDebug("> {Method} {FullURL} {BodyLength} bytes",
-                            request.Method, request.FullURL, bodyBytes.Length);
-                        ProxyHelperUtils.LogHeaders(proxyRequest.Headers, ">", _logger);
-                        ProxyHelperUtils.LogHeaders(proxyRequest.Content.Headers, "  >", _logger);
-                        //string bodyString = System.Text.Encoding.UTF8.GetString(bodyBytes);
-                        //Console.WriteLine($"Body Content: {bodyString}");
-                    }
+                    ProxyHelperUtils.FinalizeBackendRequest(proxyRequest, request, bodyBytes.Length, _logger);
 
                     // Send the request and get the response
                     proxyStartDate = DateTime.UtcNow;
@@ -1548,8 +1525,7 @@ public class ProxyWorker : IConfigChangeSubscriber
                 _logger.LogDebug("Streaming to {Destination} for request {Guid}", destinationType, request.Guid);
 
                 var addedToFlusher = _streamFlusher.AddStream(destination);
-                var debugStream = request.Headers["S7PDEBUGSTREAM"] is {} debugValue && debugValue.Equals("true", StringComparison.OrdinalIgnoreCase);
-                await processor.CopyToAsync(proxyResponse.Content, destination, debugStream).ConfigureAwait(false);
+                await processor.CopyToAsync(proxyResponse.Content, destination, request.DebugStream).ConfigureAwait(false);
                 if (addedToFlusher)
                 {
                     _streamFlusher.RemoveStream(destination);

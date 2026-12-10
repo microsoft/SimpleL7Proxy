@@ -24,7 +24,7 @@ Distinguish proxy TTL expiration from a backend-originated `412` before changing
 
 ```bash
 curl -sS -D response.headers -o response.body \
-    -H "S7PDEBUG: true" http://<proxy-host>/<request-path>
+    http://<proxy-host>/<request-path>
 cat response.headers response.body
 ```
 

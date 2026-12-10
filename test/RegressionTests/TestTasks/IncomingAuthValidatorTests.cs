@@ -324,6 +324,55 @@ public sealed class IncomingAuthValidatorTests : IRegressionTestMetadata
         Assert.AreEqual(status, error.StatusCode);
     }
 
+    [DataTestMethod]
+    [DataRow(null, AppA, true, false)] // Anonymous or key-only: no validated bearer.
+    [DataRow("invalid", AppA, true, false)]
+    [DataRow(AppB, AppA, true, false)]
+    [DataRow(AppA, "", true, false)]
+    [DataRow(AppA, AppA, false, false)]
+    [DataRow(AppA, AppA, true, true)]
+    public async Task OnlyAnAllowlistedSignedCallerCanTrace(string? tokenCaller, string allowed, bool trace, bool granted) {
+        using var request = new RequestData();
+        request.Headers["X-MS-CLIENT-PRINCIPAL-ID"] = AppA;
+        if (trace) request.Headers["s7pDebug"] = "TrUe";
+        request.Headers["s7pDebugStream"] = request.Headers["s7pDebugBody"] = "true";
+        request.Headers["X-Trace-Fixture"] = "retained";
+        if (tokenCaller != null) {
+            using var rsa = RSA.Create(2048);
+            var key = new RsaSecurityKey(rsa);
+            var validator = CreateOAuthValidator();
+            validator.validationParameters.ConfigurationManager = null;
+            validator.validationParameters.IssuerSigningKey = key;
+            var token = tokenCaller == "invalid" ? "not-a-jwt" : CreateToken(new(),
+                new SigningCredentials(key, SecurityAlgorithms.RsaSha256), new() { ["azp"] = tokenCaller });
+            Assert.AreEqual(tokenCaller != "invalid", (await Server.ValidateBearerTokenAsync(token, "", validator, request, NullLogger.Instance)).isValid);
+        }
+        var options = ConfigParser.ApplyEnv(new() { ["DebugCallerAppIds"] = allowed.ToUpperInvariant() }, new());
+        request.ApplyDebugPolicy(options.DebugCallerAppIds);
+        Assert.AreEqual(granted, request.Debug);
+        Assert.AreEqual(granted, request.DebugStream);
+        using var outgoing = new HttpRequestMessage { Content = new ByteArrayContent([]) };
+        ProxyHelperUtils.CopyHeaders(request.Headers, outgoing, true);
+        foreach (var name in new[] { "s7pDebug", "S7PDebugStream", "s7pDebugBody" }) {
+            Assert.IsNull(request.Headers[name]);
+            outgoing.Headers.Add(name, "true");
+            outgoing.Content.Headers.Add(name, "true");
+        }
+        ProxyHelperUtils.FinalizeBackendRequest(outgoing, request, 0, NullLogger.Instance);
+        CollectionAssert.AreEquivalent(new[] { "X-Trace-Fixture" }, outgoing.Headers.Select(h => h.Key).ToArray());
+        Assert.IsFalse(outgoing.Content.Headers.Any(h => h.Key.StartsWith("s7pdebug", StringComparison.OrdinalIgnoreCase)));
+        request.Populate("id", Guid.NewGuid(), "restored", "/", "POST", DateTime.UtcNow, new() { ["S7PDEBUG"] = "true" });
+        request.ApplyDebugPolicy(options.DebugCallerAppIds);
+        Assert.IsFalse(request.Debug);
+        Assert.IsFalse(request.DebugStream);
+    }
+
+    [TestMethod]
+    public void InvalidDebugCallerListCannotGrantDebug() {
+        Assert.ThrowsException<FormatException>(() =>
+            ConfigParser.ApplyEnv(new() { ["DebugCallerAppIds"] = $"{AppA},*" }, new()));
+    }
+
     private static IncomingAuthValidator CreateOAuthValidator()
     {
         var validator = new IncomingAuthValidator();

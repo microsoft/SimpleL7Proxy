@@ -141,6 +141,7 @@
 - This repository's WSL environment does not include `rg`; use `git grep` for tracked-file searches.
 - Build host and `Path_*` route changes as one candidate snapshot; validate every host, route, and `via` reference before activation so a rejected warm update retains the last known-good snapshot.
 - Caller-bound routing uses the validated bearer identity on RequestData, never a header or restored telemetry. Resolve candidates and bindings from one snapshot; do not cache caller-filtered pools in path-only shared iterators.
+- Request debug flags belong to the authenticated request, not its forwarded or restored headers. Apply the caller policy after admission and header stripping; remove debug controls after backend authentication so later header additions cannot reintroduce them.
 - Preserve each file's existing EOL convention. Use editor-native `apply_patch` for content changes and never use shell commands to normalize or rewrite files.
 - Keep the repository's autocrlf setting during `git diff --check`. Disabling it on this Windows/WSL worktree can classify every CRLF line as trailing whitespace; use `-c core.whitespace=cr-at-eol` for a CRLF-aware check instead of rewriting file endings.
 - Normalize CRLF only in memory for content assertions. Verify configuration exports against expected keys and values, not a guessed minimum catalog size.

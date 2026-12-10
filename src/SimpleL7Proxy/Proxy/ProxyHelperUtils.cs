@@ -1,4 +1,5 @@
 using System.Collections.Frozen;
+using System.Collections.Immutable;
 using System.Collections.Specialized;
 using System.Net;
 using System.Text;
@@ -13,6 +14,9 @@ namespace SimpleL7Proxy.Proxy;
 /// </summary>
 public static class ProxyHelperUtils
 {
+    internal static readonly ImmutableArray<string> DebugControlHeaders =
+        ["S7PDEBUG", "S7PDEBUGSTREAM", "S7PDEBUGBODY"];
+
     // Exclude hop-by-hop and restricted headers that HttpListener manages
     private static readonly FrozenSet<string> ExcludedHeaders = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
@@ -48,6 +52,20 @@ public static class ProxyHelperUtils
                 targetMessage.Headers.TryAddWithoutValidation(key, sourceHeaders[key]);
             }
         }
+    }
+
+    internal static void FinalizeBackendRequest(HttpRequestMessage message, RequestData request, int bodyLength, ILogger logger) {
+        // Also strip headers introduced after the client copy (e.g. by host authentication).
+        foreach (var header in DebugControlHeaders) {
+            message.Headers.Remove(header);
+            message.Content?.Headers.Remove(header);
+        }
+
+        if (!request.Debug) return;
+        logger.LogDebug("> {Method} {FullURL} {BodyLength} bytes", request.Method, request.FullURL, bodyLength);
+        LogHeaders(message.Headers, ">", logger);
+        if (message.Content is not null)
+            LogHeaders(message.Content.Headers, "  >", logger);
     }
 
     /// <summary>
