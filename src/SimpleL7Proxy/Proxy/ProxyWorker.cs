@@ -323,6 +323,7 @@ public class ProxyWorker : IConfigChangeSubscriber
         // Get a list of hosts that COULD potentially fullfill the request.  
         // If tokenomics are enabled, we'll filter by model later
         var (iterator, iterationState, modifiedPath) = CreateHostIterator(request);
+        var exportRoute = request.EventData.ExportRoute;
 
         // Use the host count from the already-created iterator 
         var matchingHostCount = iterator.HostCount;
@@ -448,6 +449,8 @@ public class ProxyWorker : IConfigChangeSubscriber
             }
 
             DateTime proxyStartDate = DateTime.UtcNow;
+            request.EventData.ExportRoute = exportRoute ?? host.Config.ConfigKey;
+            if (request.TokenomicsSummary is { } summary) summary.ExportRoute = request.EventData.ExportRoute;
 
             // track the number of attempts
             request.BackendAttempts++;
@@ -464,6 +467,7 @@ public class ProxyWorker : IConfigChangeSubscriber
             requestAttempt = new ProxyEvent(request.EventData)
             {
                 Type = EventType.BackendRequest,
+                ExportBackendKey = host.Config.ConfigKey,
                 ParentId = request.ParentId,
                 MID = $"{request.MID}-{request.LifetimeBackendAttempts}",
                 Method = request.Method,
@@ -1177,6 +1181,7 @@ public class ProxyWorker : IConfigChangeSubscriber
         var iterationMode = request.IterationMode;
 
         var routeMatch = _backends.MatchRoute(request.Path);
+        request.EventData.ExportRoute = routeMatch?.Route.Name;
         var usesPriorityRouting = routeMatch != null ||
             _backends.GetHosts().Any(host =>
                 host.Config.PriorityGroup != 1 || host.Config.AcceptablePriorities.Count > 0);

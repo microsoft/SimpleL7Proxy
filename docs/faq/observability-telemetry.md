@@ -16,7 +16,7 @@ Two mechanisms run side by side. Standard ASP.NET telemetry (requests, dependenc
 
 ### What does each event contain?
 
-Standard fields include a correlation ID (`S7P_RequestId`), the backend that handled the request (`BackendHost`), its priority (`S7P_Priority`), circuit-breaker status, and retry count, plus request timing and, for streaming AI responses, token usage.
+The [producer-side metadata policy](../concepts/observability.md) keeps status, timings, attempts, verified caller application, configured route and approved model labels, opaque correlation IDs, and measured token counts when present. Headers, full URLs, raw users, arbitrary fields, and error messages are not exported.
 
 ### How are tokens counted for streaming responses?
 

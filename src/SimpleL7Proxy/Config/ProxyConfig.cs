@@ -69,6 +69,12 @@ public class ProxyConfig
     public int MaxAttempts { get; set; } = 10;
 
     // ── Logging ──
+    [ConfigOption("Logging:EventModelLabels", Mode = ConfigMode.Cold)]
+    public List<string> EventModelLabels { get; set; } = [];
+    [ConfigOption("Logging:EventUserAliasKey", Mode = ConfigMode.Cold, Sensitive = true)]
+    public string EventUserAliasKey { get; set; } = "";
+    [ConfigOption("Logging:LocalEventDebug", Mode = ConfigMode.Cold)]
+    public bool LocalEventDebug { get; set; }
     [ConfigOption("Logging:LogAllRequestHeaders")]
     public bool LogAllRequestHeaders { get; set; } = false;
     [ConfigOption("Logging:LogAllRequestHeadersExcept")]
@@ -380,6 +386,7 @@ public class ProxyConfig
 
         // Clone collection properties so mutations don't leak between instances.
         clone.AcceptableStatusCodes = (int[])AcceptableStatusCodes.Clone();
+        clone.EventModelLabels = new List<string>(EventModelLabels);
         clone.DependancyHeaders = new List<string>(DependancyHeaders);
         clone.DisallowedHeaders = new List<string>(DisallowedHeaders);
         clone.LogAllRequestHeadersExcept = new List<string>(LogAllRequestHeadersExcept);

@@ -23,6 +23,7 @@ using SimpleL7Proxy.Async.ServiceBus;
 using SimpleL7Proxy.Rules;
 
 using Shared.HealthProbe;
+using Shared.Auth;
 
 
 namespace SimpleL7Proxy;
@@ -407,6 +408,7 @@ public class Server : BackgroundService, IConfigChangeSubscriber
                     }
 
                     ed = rd.EventData;
+                    ed.ExportRoute = _backends.MatchRoute(rd.Path)?.Route.Name;
                     ed["Date"] = DateTime.UtcNow.ToString("o");
                     ed.Uri = rd.Context!.Request.Url!;
                     ed.Method = rd.Method ?? "N/A";
@@ -528,7 +530,7 @@ public class Server : BackgroundService, IConfigChangeSubscriber
                                     else if (isBearer && authMode is IncomingAuthModeEnum.Mixed or IncomingAuthModeEnum.OAuth2)
                                     {
                                         var token = incomingKey["Bearer ".Length..].Trim();
-                                        (isValid, message, authAppID) = await ValidateBearerTokenAsync(token, message, authValidator);
+                                        (isValid, message, authAppID) = await ValidateBearerTokenAsync(token, message, authValidator, rd, _logger);
                                     }
                                     else if (authMode is IncomingAuthModeEnum.Mixed or IncomingAuthModeEnum.Key)
                                     {
@@ -961,12 +963,16 @@ public class Server : BackgroundService, IConfigChangeSubscriber
         return (false, message);
     }
 
-    private async Task<(bool isValid, string message, string appid)> ValidateBearerTokenAsync(
+    internal static async Task<(bool isValid, string message, string appid)> ValidateBearerTokenAsync(
         string token,
         string message,
-        IncomingAuthValidator authValidator)
+        IncomingAuthValidator authValidator,
+        RequestData request,
+        ILogger logger)
     {
         var appid = string.Empty;
+        request.EventData.ExportCaller = null;
+        request.EventData.ExportSubject = null;
 
         if (string.IsNullOrWhiteSpace(token))
         {
@@ -1011,12 +1017,17 @@ public class Server : BackgroundService, IConfigChangeSubscriber
                 }
             }
 
+            if (Guid.TryParseExact(appid, "D", out var verifiedApp) && verifiedApp != Guid.Empty) {
+                request.EventData.ExportCaller = verifiedApp;
+                if (Guid.TryParseExact(claimMap.GetValueOrDefault("oid"), "D", out var subject))
+                    request.EventData.ExportSubject = subject;
+            }
             return (true, message, appid);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, $"An error occurred while validating the token: {ex.Message}");
-            return (false, "An error occurred while validating the token: " + ex.Message, appid);
+            logger.LogError("Bearer token validation failed ({ErrorType}).", ex.GetType().Name);
+            return (false, "Bearer token validation failed.", appid);
         }
     }
 

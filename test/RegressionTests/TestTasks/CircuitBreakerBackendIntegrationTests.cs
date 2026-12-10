@@ -65,10 +65,12 @@ public sealed partial class PolicyScenarioIntegrationTests
             await WaitForActiveBackendsAsync(proxy, eventLogPath, expectedCount: 1, timeout);
 
             var requestPath = "/client-read-disconnect-" + Guid.NewGuid().ToString("N");
+            var parent = Guid.NewGuid().ToString("N");
             var partialBody = Encoding.UTF8.GetBytes("{\"message\":\"partial\"}");
             var responseText = await SendTruncatedRequestAsync(
                 proxyPort,
                 requestPath,
+                parent,
                 partialBody,
                 partialBody.Length + 32,
                 timeout);
@@ -79,11 +81,12 @@ public sealed partial class PolicyScenarioIntegrationTests
 
             var exceptionEvent = await WaitForClientReadExceptionEventAsync(
                 eventLogPath,
-                requestPath,
+                ExportedId(parent),
                 timeout);
             Assert.AreEqual("S7P-Exception", GetProperty(exceptionEvent, "Type"));
             Assert.AreEqual("400", GetProperty(exceptionEvent, "Status"));
-            Assert.AreEqual("Client Read Exception", GetProperty(exceptionEvent, "Error"));
+            Assert.AreEqual("ClientRead", GetProperty(exceptionEvent, "ErrorClass"));
+            Assert.IsFalse(exceptionEvent.TryGetProperty("Path", out _) || exceptionEvent.TryGetProperty("Error", out _));
 
             using var backendClient = new HttpClient
             {
@@ -578,6 +581,7 @@ public sealed partial class PolicyScenarioIntegrationTests
     private static async Task<string> SendTruncatedRequestAsync(
         int proxyPort,
         string requestPath,
+        string parent,
         byte[] partialBody,
         int declaredContentLength,
         TimeSpan timeout)
@@ -589,6 +593,7 @@ public sealed partial class PolicyScenarioIntegrationTests
         var headers = Encoding.ASCII.GetBytes(
             $"POST {requestPath} HTTP/1.1\r\n" +
             $"Host: 127.0.0.1:{proxyPort}\r\n" +
+            $"ParentId: {parent}\r\n" +
             "Content-Type: application/json\r\n" +
             $"Content-Length: {declaredContentLength}\r\n" +
             "Connection: close\r\n\r\n");
@@ -604,7 +609,7 @@ public sealed partial class PolicyScenarioIntegrationTests
 
     private static async Task<JsonElement> WaitForClientReadExceptionEventAsync(
         string eventLogPath,
-        string requestPath,
+        string parent,
         TimeSpan timeout)
     {
         var stopwatch = Stopwatch.StartNew();
@@ -621,8 +626,7 @@ public sealed partial class PolicyScenarioIntegrationTests
                             using var document = JsonDocument.Parse(line);
                             var root = document.RootElement;
                             if (string.Equals(GetProperty(root, "Type"), "S7P-Exception", StringComparison.Ordinal) &&
-                                string.Equals(GetProperty(root, "Path"), requestPath, StringComparison.Ordinal) &&
-                                string.Equals(GetProperty(root, "Error"), "Client Read Exception", StringComparison.Ordinal))
+                                GetProperty(root, "ParentId") == parent)
                             {
                                 return root.Clone();
                             }
@@ -643,7 +647,7 @@ public sealed partial class PolicyScenarioIntegrationTests
         }
 
         throw new TimeoutException(
-            $"Timed out waiting for the client-read exception event for {requestPath} in {eventLogPath}.");
+            $"Timed out waiting for the client-read exception event for {parent} in {eventLogPath}.");
     }
 
     private static DateTime ParseCircuitBreakerLogTimestamp(string value)

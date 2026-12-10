@@ -1,6 +1,18 @@
 # Observability & Telemetry
 
-SimpleL7Proxy captures telemetry for every proxied request, including token usage extracted from streaming AI responses.
+SimpleL7Proxy exports structured operational metadata without forwarding arbitrary request or response text to its event sinks.
+
+- **Every `ProxyEvent` export uses the same producer-side field allowlist**, including Application Insights, Event Hubs, file and custom event loggers.
+- Only validated bearer claims identify a caller. User attribution is absent unless the operator configures a pseudonymization key.
+- A fresh event is evidence of activity, not proof that usage was measured, priced or enforced.
+
+| Environment option | App Configuration (cold; restart required) | Default | Meaning |
+|---|---|---|---|
+| `EventModelLabels` | `Cold:Logging:EventModelLabels` | empty | Exact, comma-separated model labels approved for export; use only non-sensitive ASCII letters, digits, dot, underscore and hyphen, 1–64 characters, starting with a letter or digit. |
+| `EventUserAliasKey` | `Cold:Logging:EventUserAliasKey` | empty | Secret: Base64 of 32 random bytes. Enables HMAC-SHA256 aliases scoped to the validated caller application and signed `oid`. Rotating it changes the aliases. |
+| `LocalEventDebug` | `Cold:Logging:LocalEventDebug` | `false` | Displays raw event details only in a non-redirected Development terminal (`DOTNET_ENVIRONMENT=Development`); does not change any exporter. |
+
+Durations are milliseconds; token counts are nonnegative integers. The policy covers `ProxyEvent` producers, not independent SDK auto-collection, application `ILogger` messages, or trace files created by other components.
 
 ## Telemetry Channels
 Data is emitted to the following configured sinks:
@@ -18,15 +30,16 @@ Every proxied request produces a `ProxyEvent` — a key/value dictionary contain
 ### How It Works
 
 ```
-ProxyEvent.SendEvent()
-    └── CompositeEventClient.SendData(json)
+ProxyEvent.SendEvent() → allowlisted metadata
+    ├── Application Insights request/dependency/exception/event
+    └── CompositeEventClient.SendData(projected JSON)
             ├── LogFileEventClient.SendData(json)   ← if "file" enabled
             ├── EventHubClient.SendData(json)        ← if "eventhub" enabled
             └── CustomLogger.SendData(json)          ← if custom type enabled
 ```
 
 1. `ProxyEvent` collects per-request data (status, duration, tokens, headers, etc.).
-2. Common fields (version, revision, container name) are injected from **Event Headers** (`ICommonEventData`).
+2. The producer selects typed fields and the compiled version. Arbitrary dictionary and common-header fields do not cross this boundary.
 3. The event is serialized and passed to `CompositeEventClient.SendData()`.
 4. `CompositeEventClient` iterates a `FrozenDictionary` snapshot of registered backends — zero-lock, zero-allocation on the hot path.
 5. Each backend buffers events in a `ConcurrentQueue` and flushes them asynchronously on a background loop.
@@ -41,7 +54,7 @@ ProxyEvent.SendEvent()
 | `EVENTHUB_CONNECTIONSTRING` | — | Connection string for Azure Event Hubs. |
 | `EVENTHUB_NAMESPACE` | — | Event Hub namespace for managed-identity auth (alternative to connection string). |
 | `EVENTHUB_NAME` | — | The specific Event Hub name to write to. |
-| `EVENT_HEADERS` | `SimpleL7Proxy.Events.CommonEventHeaders` | Fully-qualified type name of the `ICommonEventData` implementation that supplies default event fields. |
+| `EVENT_HEADERS` | `SimpleL7Proxy.Events.CommonEventHeaders` | In-process default fields; cannot expand the export allowlist. |
 
 ### Built-in Backends
 
@@ -145,7 +158,7 @@ The proxy uses `ActivatorUtilities.CreateInstance` to construct custom loggers, 
 <details>
 <summary>Custom Event Headers</summary>
 
-Every event includes a set of **default fields** (version, revision, container name) that are injected by an `ICommonEventData` implementation. You can customize these fields by providing your own class.
+`ICommonEventData` supplies in-process default fields. It is not a way to export extra dimensions: only the compiled `Ver` is included in projected events. Container/replica names and custom defaults are omitted.
 
 ### Default Behaviour
 
@@ -154,8 +167,8 @@ The built-in `CommonEventHeaders` class produces:
 | Field | Source |
 | :--- | :--- |
 | `Ver` | `Constants.VERSION` (build-time) |
-| `Revision` | `BackendOptions.Revision` |
-| `ContainerApp` | `BackendOptions.ContainerApp` |
+| `Replica` | `ProxyConfig.ReplicaName` (not exported) |
+| `ContainerApp` | `ProxyConfig.ContainerApp` (not exported) |
 
 ### Creating a Custom Implementation
 
@@ -233,15 +246,34 @@ requests
 | summarize avg(TotalTokens) by bin(timestamp, 1h)
 ```
 
-## Standard Request Telemetry
-Every request includes standard fields useful for operational monitoring:
+## Interpret a request or retry
 
-*   **`S7P_RequestId`**: Unique correlation ID.
-*   **`BackendHost`**: The specific backend URL that handled the request.
-*   **`S7P_Priority`**: The priority queue assigned to the request.
-*   **`CircuitBreakerStatus`**: Whether the host was healthy.
-*   **`Retries`**: Number of Retry attempts performed.
+**Join records by their opaque correlation IDs, not by a URL or user name.** Valid GUIDs and proxy-generated request/attempt IDs become 32 hex characters; malformed IDs are omitted. `MatchedRoute` comes from a configured route or selected host key, never from the raw path. Do not put sensitive data in operator-defined route or model names.
 
-## Tuning Logging
-*   **`LogAllRequestHeaders` / `LogAllResponseHeaders`**: Enable full header capture for debugging (be careful with PII/Secrets).
-*   **`LogAllRequestHeadersExcept`**: Blacklist sensitive headers (e.g., `Authorization`, `api-key`) to prevent leaking credentials.
+```text
+Status=429
+Attempts=2
+ErrorClass=Throttled
+```
+
+| Worked example | Export | Meaning |
+|---|---|---|
+| A verified caller sends a request with a query and a user agent | `ValidatedCallerAppId`, no URL or user agent | The caller application, not an incoming identity header, was authenticated. |
+| A second backend attempt returns HTTP 429 after 42 ms | `Attempts=2`, `Status=429`, `Duration=42`, `ErrorClass=Throttled` | Investigate throttling without collecting the backend error text. |
+| A Tokenomics outcome reports unavailable usage | `UsageAvailable=false`, no canonical token counts | Timing/status can be current while financial reporting is incomplete. |
+
+> [!NOTE]
+> A connected Companion reader does not establish freshness. Check the latest valid summary timestamp, outcome count and `UsageAvailable` coverage. Missing usage is not zero usage, and event delivery does not enforce a budget.
+
+## Debug locally
+
+**Header capture and request debug flags cannot widen the exported schema.** For local diagnosis only, start the proxy in an interactive terminal:
+
+```powershell
+$env:DOTNET_ENVIRONMENT = 'Development'
+$env:LocalEventDebug = 'true'
+dotnet run --project src/SimpleL7Proxy
+```
+
+> [!WARNING]
+> The terminal may display sensitive raw event data. Do not record or share it. A redirected stdout/stderr keeps the metadata-only view; Event Hubs, Application Insights, file and custom event sinks never opt out.

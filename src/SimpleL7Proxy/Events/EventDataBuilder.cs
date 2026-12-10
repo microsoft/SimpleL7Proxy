@@ -84,7 +84,7 @@ public class EventDataBuilder
         eventData["Url"] = request.FullURL;
         var timeTaken = DateTime.UtcNow - request.EnqueueTime;
         eventData.Duration = timeTaken;
-        eventData["Total-Latency"] = timeTaken.TotalMilliseconds.ToString("F3");
+        eventData["Total-Latency"] = timeTaken.TotalMilliseconds.ToString("F3", CultureInfo.InvariantCulture);
         eventData["Attempts"] = request.BackendAttempts.ToString();
         
         if (proxyData != null)
@@ -93,7 +93,7 @@ public class EventDataBuilder
                 ? proxyData.BackendHostname 
                 : "N/A";
             eventData["Response-Latency"] = proxyData.ResponseDate != default && request.DequeueTime != default
-                ? (proxyData.ResponseDate - request.DequeueTime).TotalMilliseconds.ToString("F3") 
+                ? (proxyData.ResponseDate - request.DequeueTime).TotalMilliseconds.ToString("F3", CultureInfo.InvariantCulture)
                 : "N/A";
             eventData["Average-Backend-Probe-Latency"] = proxyData.CalculatedHostLatency != 0 
                 ? proxyData.CalculatedHostLatency.ToString("F3") + " ms" 
