@@ -54,7 +54,11 @@ public sealed partial class PolicyScenarioIntegrationTests : IRegressionTestMeta
             ["request-body-read-failure"] = new(
                 "Request Lifecycle",
                 "Disconnected request body handling",
-                "Ensures an incomplete client request returns HTTP 400, emits exception telemetry, and is not forwarded to a backend.")
+                "Ensures an incomplete client request returns HTTP 400, emits exception telemetry, and is not forwarded to a backend."),
+            ["admission-refusal"] = new(
+                "Security",
+                "Admission refusal before dispatch",
+                "Ensures enforced admission refuses an unverifiable caller before queueing, with admission headers and telemetry, and never reaches a backend.")
         };
 
     private const int StartupTimeoutSeconds = 180;

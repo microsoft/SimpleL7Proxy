@@ -602,6 +602,12 @@ public class ProxyWorker : IConfigChangeSubscriber
                     HealthCheckService.EnterState(_id, WorkerState.Sending);
                     try
                     {
+                        // Admission: re-check the grant and claim a paid slot before the backend send.
+                        if (_wrkCntxt.Admission is { Enabled: true } admission)
+                        {
+                            await admission.BeforeDispatchAsync(request).ConfigureAwait(false);
+                        }
+
                         // ASYNC: Calculate the timeout, start async worker
                         _isEvictingAsyncRequest = false;
                         requestState = "Backend Attempt ";
@@ -939,6 +945,9 @@ public class ProxyWorker : IConfigChangeSubscriber
             }
             finally
             {
+                // Without a response the provider may have done work, so the admission slot stays charged.
+                _wrkCntxt.Admission?.EndAttempt(request, responseHeaders is null ? null : (int)lastStatusCode, SuccessfulRequest);
+
                 // Add the request attempt to the summary
                 requestAttempt.Duration = DateTime.UtcNow - proxyStartDate;
                 requestAttempt.SendEvent();  // Log the dependent request attempt
@@ -1629,6 +1638,11 @@ public class ProxyWorker : IConfigChangeSubscriber
                                 (DateTime.UtcNow - request.EnqueueTime).TotalMilliseconds);
                         }
                     }
+                }
+
+                if (_wrkCntxt.Admission is { Enabled: true } admission)
+                {
+                    await admission.SettleFromResponseAsync(request, (int)proxyResponse.StatusCode).ConfigureAwait(false);
                 }
                 
                 await _lifecycleManager.HandleBackgroundRequestLifecycle(request, processor!).ConfigureAwait(false);

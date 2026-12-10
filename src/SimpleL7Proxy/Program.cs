@@ -14,6 +14,7 @@ using SimpleL7Proxy.Backend.Iterators;
 
 using Azure.Messaging.ServiceBus;
 
+using SimpleL7Proxy.Admission;
 using SimpleL7Proxy.Async;
 using SimpleL7Proxy.Config;
 using SimpleL7Proxy.Events;
@@ -336,6 +337,8 @@ public class Program
         services.AddSingleton<HealthCheckService>();
         services.AddSingleton<RequestLifecycleManager>();
         services.AddSingleton<EventDataBuilder>();
+        RegisterAdmissionLedger(services, startupLogger, backendOptions.AdmissionLedger);
+        services.AddSingleton<AdmissionController>();
 
         foreach (var provider in backendOptions.AuthProviderClass.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
@@ -706,6 +709,44 @@ public class Program
             services.AddSingleton<IRequestPreprocessorPlugin, AllowAllRequestPreprocessorPlugin>();
             startupLogger.LogInformation("[CONFIGS] No request preprocessor plugins configured. Using AllowAllRequestPreprocessorPlugin.");
         }
+    }
+
+    /// <summary>
+    /// Registers the admission ledger named by Admission:Ledger. "memory" selects the process-local
+    /// ledger; any other value names a type in this assembly implementing IAdmissionLedger. A ledger
+    /// that cannot be found or created is replaced by one that refuses every reservation.
+    /// </summary>
+    private static void RegisterAdmissionLedger(IServiceCollection services, ILogger startupLogger, string? ledgerName)
+    {
+        var name = string.IsNullOrWhiteSpace(ledgerName) ? "memory" : ledgerName.Trim();
+        if (name.Equals("memory", StringComparison.OrdinalIgnoreCase))
+        {
+            services.AddSingleton<IAdmissionLedger>(_ => new InMemoryAdmissionLedger());
+            return;
+        }
+
+        var assembly = typeof(Program).Assembly;
+        var ledgerType = assembly.GetType(name, throwOnError: false)
+            ?? Array.Find(assembly.GetTypes(), t => t.Name.Equals(name, StringComparison.Ordinal));
+        if (ledgerType == null || ledgerType.IsAbstract || !typeof(IAdmissionLedger).IsAssignableFrom(ledgerType))
+        {
+            startupLogger.LogError("[CONFIGS] Admission ledger '{Ledger}' not found or invalid; admission reservations will be refused.", name);
+            services.AddSingleton<IAdmissionLedger>(new UnavailableAdmissionLedger("ledger type not found"));
+            return;
+        }
+
+        services.AddSingleton<IAdmissionLedger>(svc =>
+        {
+            try
+            {
+                return (IAdmissionLedger)ActivatorUtilities.CreateInstance(svc, ledgerType);
+            }
+            catch (Exception ex)
+            {
+                startupLogger.LogError("[CONFIGS] Admission ledger '{Ledger}' could not be created ({ErrorType}); admission reservations will be refused.", name, ex.GetType().Name);
+                return new UnavailableAdmissionLedger("ledger creation failed");
+            }
+        });
     }
 
     /// <summary>

@@ -24,6 +24,7 @@ using SimpleL7Proxy.Rules;
 
 using Shared.HealthProbe;
 using Shared.Auth;
+using SimpleL7Proxy.Admission;
 
 
 namespace SimpleL7Proxy;
@@ -48,6 +49,7 @@ public class Server : BackgroundService, IConfigChangeSubscriber
     //private readonly IServiceBusRequestService _serviceBusRequestService;
     private readonly ILogger<Server> _logger;
     private readonly IQueuedBlobWriter _blobWriter;
+    private readonly AdmissionController? _admission;
     private static bool _isShuttingDown = false;
 
     private volatile IncomingAuthValidator _authValidator = new();
@@ -90,7 +92,8 @@ public class Server : BackgroundService, IConfigChangeSubscriber
         HealthCheckService healthService,
         ProbeServer probeServer,
         ConfigChangeNotifier configChangeNotifier,
-        ILogger<Server> logger)
+        ILogger<Server> logger,
+        AdmissionController? admission = null)
     {
         ArgumentNullException.ThrowIfNull(backendOptions, nameof(backendOptions));
         ArgumentNullException.ThrowIfNull(backends, nameof(backends));
@@ -118,6 +121,7 @@ public class Server : BackgroundService, IConfigChangeSubscriber
         _requestsQueue = requestsQueue;
         _priorityHeaderName = _options.PriorityKeyHeader;
         _probeServer = probeServer;
+        _admission = admission;
 
         configChangeNotifier.Subscribe(this,
            [options => options.PriorityKeyHeader,
@@ -502,6 +506,8 @@ public class Server : BackgroundService, IConfigChangeSubscriber
                         }
                         else
                         {
+                            // Set only from a validated bearer token; never from client headers.
+                            string? verifiedCallerAppId = null;
 
                             try
                             {
@@ -533,6 +539,9 @@ public class Server : BackgroundService, IConfigChangeSubscriber
                                     {
                                         var token = incomingKey["Bearer ".Length..].Trim();
                                         (isValid, message, authAppID) = await ValidateBearerTokenAsync(token, message, authValidator, rd, _logger);
+                                        verifiedCallerAppId = isValid && rd.ValidatedCallerAppId is { } validatedCaller && validatedCaller != Guid.Empty
+                                            ? validatedCaller.ToString("D")
+                                            : null;
                                     }
                                     else if (authMode is IncomingAuthModeEnum.Mixed or IncomingAuthModeEnum.Key)
                                     {
@@ -759,6 +768,12 @@ public class Server : BackgroundService, IConfigChangeSubscriber
                                 rd.CalculateExpiration(_options.DefaultTTLSecs, _options.TTLHeader);
                                 ed["DefaultTimeout"] = rd.defaultTimeout.ToString();
 
+                                // Admission: verified caller, grant, token limit and budget checks before queue insertion.
+                                if (_admission is { Enabled: true } admission && rd.Type != RequestType.StatusCheck)
+                                {
+                                    await admission.AdmitAsync(rd, verifiedCallerAppId).ConfigureAwait(false);
+                                }
+
                                 // Publish Queued before handing the request to workers so it cannot race with Processing.
                                 if (rd.runAsync)
                                 {
@@ -874,6 +889,10 @@ public class Server : BackgroundService, IConfigChangeSubscriber
 
                         ed.SendEvent();
                         _userPriority.removeRequest(rd.UserID, rd.Guid);
+
+                        // Return any admission reservation for a request that never reached the queue.
+                        if (_admission is { Enabled: true } admission)
+                            await admission.CompleteAsync(rd).ConfigureAwait(false);
                     }
                     else
                     {
