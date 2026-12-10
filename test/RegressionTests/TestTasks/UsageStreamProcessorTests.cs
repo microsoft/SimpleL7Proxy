@@ -207,6 +207,24 @@ public sealed class UsageStreamProcessorTests
         return await ProcessAsync(processor, responseBody);
     }
 
+    [TestMethod]
+    [DataRow("{\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0}}", true)]
+    [DataRow("{\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}", true)]
+    [DataRow("{\"usage\":{\"prompt_tokens\":10}}", false)]
+    [DataRow("{\"usage\":{\"completion_tokens\":2}}", false)]
+    [DataRow("{\"usage\":{\"total_tokens\":12}}", false)]
+    [DataRow("{\"usage\":{\"prompt_tokens\":-1,\"completion_tokens\":2}}", false)]
+    [DataRow("{\"usage\":{\"prompt_tokens\":2147483648,\"completion_tokens\":2}}", false)]
+    [DataRow("{\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":-1}}}", false)]
+    [DataRow("{\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":11}}}", false)]
+    [DataRow("{\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}", false)]
+    public async Task UsageAvailability_RequiresCompleteValidUsageWithoutChangingResponse(string body, bool available)
+    {
+        var (output, stats) = await ProcessAsync(body);
+        Assert.AreEqual(body, output);
+        Assert.AreEqual(available, LLMHandler.PopulateUsage("gpt-4o", stats).UsageAvailable);
+    }
+
     private static async Task<(string Output, Dictionary<string, string> Stats)> ProcessAsync(
         IStreamProcessor processor,
         string responseBody)

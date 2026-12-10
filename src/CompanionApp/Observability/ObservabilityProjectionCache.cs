@@ -11,7 +11,7 @@ public sealed class ObservabilityProjectionCache
     private readonly ObservabilitySnapshot _publication;
     private readonly MonitorSnapshot _analyticsSnapshot;
     private readonly IReadOnlyDictionary<MultiRequestStatusItem, ObservedRequestSnapshot> _sourceRequests;
-    private readonly Dictionary<(string Scope, string Environment, string User, string Model), ObservabilityRequestProjection> _requests = new();
+    private readonly Dictionary<(string Scope, string Environment, string User, string Model, string Application), ObservabilityRequestProjection> _requests = new();
     private readonly Dictionary<(ObservabilityRequestProjection Requests, string ShareMetric, string TrendMetrics), InsightsProjection> _insights = new();
 
     private ObservabilityProjectionCache(ObservabilitySnapshot publication)
@@ -33,11 +33,11 @@ public sealed class ObservabilityProjectionCache
     public ObservabilityCircuitView CreateCircuitView() => new(_publication.Monitor);
 
     /// <summary>Returns prepared endpoint, path, user, and filter projections for the supplied query.</summary>
-    public ObservabilityRequestProjection GetRequests(string scope, string environment, string user, string model)
+    public ObservabilityRequestProjection GetRequests(string scope, string environment, string user, string model, string application = "All applications")
     {
         lock (_gate)
         {
-            var key = (scope, environment, user, model);
+            var key = (scope, environment, user, model, application);
             if (!_requests.TryGetValue(key, out var projection))
             {
                 // Bound arbitrary user queries while retaining currently displayed projections.
@@ -47,7 +47,7 @@ public sealed class ObservabilityProjectionCache
                     _insights.Clear();
                 }
 
-                projection = new(_analyticsSnapshot, _publication.Monitor, _sourceRequests, _publication.Scopes, scope, environment, user, model);
+                projection = new(_analyticsSnapshot, _publication.Monitor, _sourceRequests, _publication.Scopes, scope, environment, user, model, application);
                 _requests.Add(key, projection);
             }
 

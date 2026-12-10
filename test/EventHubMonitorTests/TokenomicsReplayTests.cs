@@ -32,6 +32,81 @@ public sealed class TokenomicsReplayTests {
     public void Cleanup() => Directory.Delete(_directory, recursive: true);
 
     [TestMethod]
+    public async Task MetadataObservation_UnknownPartialAndMeasuredZeroRemainDistinct() {
+        var app = Guid.NewGuid().ToString("D");
+        var records = new List<string>();
+        foreach (var kind in new[] { "known", "missing", "partial", "zero" }) {
+            var fields = JsonSerializer.Deserialize<Dictionary<string, string>>(Event(kind, "RequestOutcome"))!;
+            fields.Remove("UserId");
+            fields.Remove("EffectiveModel");
+            fields.Remove("RequestedModel");
+            fields["Model"] = kind;
+            fields["ValidatedCallerAppId"] = app;
+            if (kind == "missing") {
+                fields["UsageAvailable"] = "false";
+                fields.Remove("InputTokens");
+                fields.Remove("OutputTokens");
+                fields.Remove("CachedTokens");
+            }
+            if (kind == "partial") fields.Remove("OutputTokens");
+            if (kind == "zero") {
+                fields["UsageAvailable"] = "true";
+                fields["InputTokens"] = fields["CachedTokens"] = fields["OutputTokens"] = "0";
+            }
+            records.Add(JsonSerializer.Serialize(fields));
+        }
+        using var store = new TokenomicsDashboardStore();
+        var clock = new ReplayClock();
+        using var replay = new TokenomicsEventReplay(TokenomicsReplayOptions.Parse(["--run", "events", WriteFile(string.Join("\n", records))]),
+            store, NullLogger<TokenomicsEventReplay>.Instance, clock);
+        await replay.StartAsync(CancellationToken.None);
+        await WaitUntil(() => clock.HasTimer);
+        clock.AdvanceSecond();
+        await replay.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(5));
+        var snapshot = store.GetSnapshot();
+        Assert.AreEqual("120 (partial)", snapshot.TotalTokens);
+        Assert.AreEqual("Unknown", snapshot.Models.Single(model => model.Name == "missing").Tokens);
+        Assert.AreEqual("Unknown", snapshot.Models.Single(model => model.Name == "partial").Tokens);
+        Assert.AreEqual("0", snapshot.Models.Single(model => model.Name == "zero").Tokens);
+        Assert.IsTrue(snapshot.Users.IsEmpty);
+        Assert.AreEqual(app, snapshot.Applications.Single().Name);
+        Assert.AreEqual(4, snapshot.Applications.Single().Requests);
+        Assert.AreEqual("120 (partial)", snapshot.Applications.Single().Tokens);
+        Assert.AreEqual("Unavailable", snapshot.Applications.Single().Spend);
+        Assert.IsTrue(snapshot.UnknownUsageBuckets.Count > 0);
+        Assert.IsTrue(snapshot.SpendLine.IsEmpty);
+        Assert.AreEqual("conic-gradient(#9ba9c1 0% 100%)", snapshot.ModelGradient);
+
+        var priced = (TokenomicsDashboardSnapshot)typeof(TokenomicsEventReplay)
+            .GetMethod("CreateSnapshot", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(replay, [null, null, new Dictionary<string, ModelTokenPricing> {
+                ["known"] = new() { Input = 1m, CachedInput = 0.1m, Output = 2m },
+                ["zero"] = new() { Input = 1m, CachedInput = 0.1m, Output = 2m }
+            }, null])!;
+        Assert.AreEqual("$117.50 (partial)", priced.Applications.Single().Spend);
+        Assert.IsTrue(priced.SpendLine.IsEmpty, "Do not draw measured spend through a partially observed bucket.");
+        Assert.IsFalse(priced.ConnectSpendPoints);
+
+        var widget = new CompanionApp.Components.Widgets.Tokenomics.TokenomicsUsersTableWidget();
+        Microsoft.AspNetCore.Components.ParameterView.FromDictionary(new Dictionary<string, object> { ["Snapshot"] = priced })
+            .SetParameterProperties(widget);
+        using var builder = new Microsoft.AspNetCore.Components.Rendering.RenderTreeBuilder();
+        typeof(CompanionApp.Components.Widgets.Tokenomics.TokenomicsUsersTableWidget)
+            .GetMethod("BuildRenderTree", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(widget, [builder]);
+#pragma warning disable BL0006 // Inspect the compiled Razor output without starting an interactive server.
+        var frames = builder.GetFrames();
+        var rendered = string.Concat(frames.Array.Take(frames.Count).Select(frame => frame.FrameType switch {
+            Microsoft.AspNetCore.Components.RenderTree.RenderTreeFrameType.Text => frame.TextContent,
+            Microsoft.AspNetCore.Components.RenderTree.RenderTreeFrameType.Markup => frame.MarkupContent,
+            _ => ""
+        }));
+#pragma warning restore BL0006
+        StringAssert.Contains(rendered, "Applications");
+        StringAssert.Contains(rendered, "$117.50 (partial)");
+        Assert.IsFalse(rendered[..rendered.IndexOf("Applications", StringComparison.Ordinal)].Contains(app));
+    }
+
+    [TestMethod]
     public void Arguments_PreserveNormalAndUiOnlyFlags_AndRejectInvalidReplay() {
         var normal = TokenomicsReplayOptions.Parse(["--uionly", "--urls", "http://localhost:5259"]);
         Assert.IsNull(normal.FileName);
@@ -785,7 +860,7 @@ public sealed class TokenomicsReplayTests {
                 $"tenant-{index % 4}", models[index % 4], models[index % 4], 2, "sample", actions[index % actions.Length]);
             if (index < 950) {
                 summary.PrepForFinalStats(HttpStatusCode.OK, TimeSpan.FromMilliseconds(100), "backend",
-                    models[index % 4], 1, 1, new LLMStats { InputTokens = 100, CachedTokens = 25, OutputTokens = 20 });
+                    models[index % 4], 1, 1, new LLMStats { UsageAvailable = true, InputTokens = 100, CachedTokens = 25, OutputTokens = 20 });
             }
             else if (actions[index % actions.Length] == TokenActionEnum.Throttle) {
                 summary.SetLocalStatus(429);

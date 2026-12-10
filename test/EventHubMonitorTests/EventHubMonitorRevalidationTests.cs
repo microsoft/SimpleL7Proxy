@@ -48,6 +48,35 @@ public sealed class EventHubMonitorRevalidationTests
     // ── §J: page loads / has data, aging disabled during import (§I #4) ──
 
     [TestMethod]
+    public async Task MetadataOnlyFixture_RetainsRouteAndApplicationWithoutInventingUserOrUsage()
+    {
+        var app = Guid.NewGuid().ToString("D");
+        var path = Path.GetTempFileName();
+        try {
+            await File.WriteAllTextAsync(path, System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, string> {
+                ["Type"] = "S7P-ProxyRequest", ["MID"] = Guid.NewGuid().ToString("N"), ["Method"] = "POST",
+                ["Status"] = "200", ["MatchedRoute"] = "Path_catalog", ["ValidatedCallerAppId"] = app,
+                ["UsageAvailable"] = "false", ["Usage.Prompt_Tokens"] = "10"
+            }));
+            var monitor = new EventHubMonitorStore();
+            using var reader = new EventHubReader(monitor, new ProxyMetricsCatalog(),
+                Options.Create(new EventHubMonitorOptions { EventHubEnabled = false, LocalFilePath = path }),
+                NullLogger<EventHubReader>.Instance);
+            await reader.StartAsync(CancellationToken.None);
+            await reader.ExecuteTask!;
+            var item = monitor.GetSnapshot().Requests.Single();
+            StringAssert.StartsWith(item.RequestHeadersText!, "POST Path_catalog");
+            StringAssert.Contains(item.RequestHeadersText!, "ValidatedCallerAppId: " + app);
+            Assert.IsTrue(string.IsNullOrEmpty(item.UserId));
+            Assert.AreEqual(0, CompanionApp.Observability.ObservedUsageParser.Parse(item).Count);
+            await reader.StopAsync(CancellationToken.None);
+        }
+        finally {
+            File.Delete(path);
+        }
+    }
+
+    [TestMethod]
     public void Import_MarksDataReceived_AndDisablesAging()
     {
         Assert.IsTrue(_snapshot.HasData, "Snapshot should report data after import.");

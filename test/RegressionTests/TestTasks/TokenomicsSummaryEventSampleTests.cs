@@ -61,6 +61,7 @@ public sealed class TokenomicsSummaryEventSampleTests : IRegressionTestMetadata 
                     backendAttempts: 1,
                     lifetimeBackendAttempts: 1,
                     usage: new LLMStats {
+                        UsageAvailable = true,
                         InputTokens = random.Next(500, 2001),
                         CachedTokens = random.Next(0, 501),
                         OutputTokens = random.Next(50, 501)

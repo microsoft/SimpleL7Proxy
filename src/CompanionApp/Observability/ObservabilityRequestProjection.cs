@@ -16,9 +16,10 @@ public sealed class ObservabilityRequestProjection
     private readonly string SelectedEnvironmentFilter;
     private readonly string SelectedUserFilter;
     private readonly string SelectedModelFilter;
+    private readonly string SelectedApplicationFilter;
     private const bool IsConnected = true;
 
-    internal ObservabilityRequestProjection(MonitorSnapshot snapshot, ObservabilityMonitorSnapshot frozenSnapshot, IReadOnlyDictionary<MultiRequestStatusItem, ObservedRequestSnapshot> sourceRequests, IReadOnlyList<ProxyMetricsCatalog.ScopeOption> scopes, string scopeId, string environment, string user, string model)
+    internal ObservabilityRequestProjection(MonitorSnapshot snapshot, ObservabilityMonitorSnapshot frozenSnapshot, IReadOnlyDictionary<MultiRequestStatusItem, ObservedRequestSnapshot> sourceRequests, IReadOnlyList<ProxyMetricsCatalog.ScopeOption> scopes, string scopeId, string environment, string user, string model, string application)
     {
         _snapshot = snapshot;
         Snapshot = frozenSnapshot;
@@ -28,6 +29,7 @@ public sealed class ObservabilityRequestProjection
         SelectedEnvironmentFilter = environment;
         SelectedUserFilter = user;
         SelectedModelFilter = model;
+        SelectedApplicationFilter = application;
         AnalyticsRequests = FilterHistoryItemsByScope().Where(MatchesSelectedFilters).ToImmutableArray();
         FilteredRequests = AnalyticsRequests.Select(item => _sourceRequests[item]).ToImmutableArray();
         HistoryItems = FilteredRequests.Where(item => !string.Equals(item.EventType, "S7P-BackendRequest", StringComparison.OrdinalIgnoreCase)).ToImmutableArray();
@@ -39,6 +41,10 @@ public sealed class ObservabilityRequestProjection
         FailedPaths = BuildPathCounts(false);
         SuccessfulUsers = BuildUserCounts(true);
         FailedUsers = BuildUserCounts(false);
+        ApplicationFilterOptions = _snapshot.Requests.Select(ResolveApplication).OfType<string>()
+            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).Prepend("All applications").ToArray();
+        SuccessfulApplications = BuildApplicationCounts(true);
+        FailedApplications = BuildApplicationCounts(false);
     }
 
     public ObservabilityMonitorSnapshot Snapshot { get; }
@@ -55,6 +61,23 @@ public sealed class ObservabilityRequestProjection
     public IReadOnlyList<PathCount> FailedPaths { get; }
     public IReadOnlyList<UserCount> SuccessfulUsers { get; }
     public IReadOnlyList<UserCount> FailedUsers { get; }
+    public IReadOnlyList<string> ApplicationFilterOptions { get; }
+    public IReadOnlyList<ApplicationCount> SuccessfulApplications { get; }
+    public IReadOnlyList<ApplicationCount> FailedApplications { get; }
+
+    private static string? ResolveApplication(MultiRequestStatusItem item)
+    {
+        var value = FirstPhaseValue(item.Phases, "ValidatedCallerAppId")
+            ?? ExtractHeaderValue(item.RequestHeadersText, "ValidatedCallerAppId");
+        return Guid.TryParse(value, out var caller) && caller != Guid.Empty ? caller.ToString("D") : null;
+    }
+
+    private IReadOnlyList<ApplicationCount> BuildApplicationCounts(bool success) => AnalyticsRequests
+        .Where(item => item.EventType is "S7P-ProxyRequest" or "S7P-ProxyRequestExpired")
+        .Where(item => (item.StatusCode is >= 200 and < 400) == success)
+        .Select(ResolveApplication).OfType<string>().GroupBy(app => app, StringComparer.Ordinal)
+        .OrderByDescending(group => group.Count()).ThenBy(group => group.Key, StringComparer.Ordinal)
+        .Take(10).Select(group => new ApplicationCount(group.Key, group.Count())).ToArray();
 
     private IReadOnlyList<EndpointTile> BuildEndpointTiles()
     {
@@ -626,6 +649,7 @@ public sealed class ObservabilityRequestProjection
             var user = ExtractHeaderValue(item.RequestHeadersText, "UserID");
             if (string.IsNullOrWhiteSpace(user))
             {
+                if (ResolveApplication(item) != null) continue;
                 user = "(unknown)";
             }
 
@@ -893,7 +917,9 @@ public sealed class ObservabilityRequestProjection
     {
         return MatchesSelectedEnvironment(item)
             && MatchesSelectedUser(item)
-            && MatchesSelectedModel(item);
+            && MatchesSelectedModel(item)
+            && (SelectedApplicationFilter == "All applications" ||
+                string.Equals(ResolveApplication(item), SelectedApplicationFilter, StringComparison.OrdinalIgnoreCase));
     }
 
     private bool MatchesSelectedEnvironment(MultiRequestStatusItem item)

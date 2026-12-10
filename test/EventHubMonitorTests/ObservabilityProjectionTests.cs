@@ -18,6 +18,23 @@ public sealed class ObservabilityProjectionTests {
     ];
 
     [TestMethod]
+    public void Applications_AreIndependentOfUsersAndCanFilterRequests() {
+        var app = Guid.NewGuid().ToString("D");
+        var request = Request(1, "", "", 200, "/one") with {
+            RequestHeadersText = $"POST /one\nValidatedCallerAppId: {app}",
+            UserId = null,
+        };
+        var cache = ObservabilityProjectionCache.For(CreatePublication(request, Request(2, "person", "", 200, "/two")));
+        var all = cache.GetRequests("all", "All envs", "All users", "All models");
+        Assert.AreEqual(app, all.SuccessfulApplications.Single().Application);
+        Assert.AreEqual("person", all.SuccessfulUsers.Single().User);
+        var filtered = cache.GetRequests("all", "All envs", "All users", "All models", app);
+        Assert.AreEqual(1, filtered.FilteredRequests.Single().RequestNumber);
+        Assert.IsFalse(all.UserFilterOptions.Contains(app));
+        Assert.IsTrue(all.ApplicationFilterOptions.Contains(app));
+    }
+
+    [TestMethod]
     public void RequestFilters_KeepGlobalStatsBackendsAndOptionsOutsideFilteredRequestSections() {
         var cache = ObservabilityProjectionCache.For(CreatePublication(
             Request(1, "alice", "model-one", 200, "/one"),
