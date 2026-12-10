@@ -26,7 +26,7 @@ RUN dotnet publish -c Release -o /app/out
 # Use ASP.NET Core runtime image
 #FROM mcr.microsoft.com/dotnet/aspnet:10.0
 #FROM mcr.microsoft.com/dotnet/aspnet:10.0-alpine
-FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.16-noble-chiseled
 
 # Set the working directory.
 WORKDIR /app
