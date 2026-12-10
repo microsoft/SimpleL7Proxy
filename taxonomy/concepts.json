@@ -1480,6 +1480,7 @@
     { "name": "LoadBalanceMode",       "type": "string", "reload": "Warm",   "default": "latency","allowed_values":["roundrobin","latency","timetofirstbyte","random"], "concept_ids": ["c-load-balance-mode"] },
     { "name": "LOGFILE_NAME",          "type": "string", "reload": "Cold",   "default": "eventslog.json", "concept_ids": ["c-log-file"] },
     { "name": "LogHeaders",            "type": "string[]","reload":"Warm",   "default": [],      "concept_ids": ["c-proxy-event"] },
+    { "name": "ObserveRequestMetadata", "type": "bool", "reload": "Cold", "default": false, "concept_ids": ["c-proxy-event"], "description": "Observes model and usage metadata only when TokenomicsEnable is false. Does not change routing, requests, policies or metrics. Model values require EventModelLabels; unknown or partial usage is not measured zero." },
     { "name": "LogAllRequestHeaders",  "type": "bool",   "reload": "Warm",   "default": false,   "concept_ids": ["c-proxy-event"] },
     { "name": "LogAllRequestHeadersExcept","type":"string[]","reload":"Warm", "default": ["Authorization"], "concept_ids": ["c-proxy-event"] },
     { "name": "LogAllResponseHeaders", "type": "bool",   "reload": "Warm",   "default": false,   "concept_ids": ["c-proxy-event"] },

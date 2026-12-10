@@ -9,6 +9,29 @@ Depending on whether you are serving live users, high-priority business workflow
 
 ## Where do you want to start?
 
+### Observe metadata without Tokenomics enforcement
+
+`ObserveRequestMetadata=false` is a cold, default-off setting (`Logging:ObserveRequestMetadata` in App Configuration).
+When enabled with `TokenomicsEnable=false`, it observes the request model and the existing response processor's usage;
+it does not change request bytes, routing, model selection, headers, admission, retries, or metrics submission.
+
+```text
+TokenomicsEnable=false
+ObserveRequestMetadata=true
+EventModelLabels=gpt-4o,gpt-4o-mini
+```
+
+Only allowlisted models appear in the existing `Model` event field; an empty allowlist emits no model.
+Existing `LogToEvents`/`LogToAI` selectors still control export: select `tokenomics` to receive request-outcome summaries.
+Choose a usage-capable backend processor to observe provider counts; observation does not select or replace the processor.
+`UsageAvailable` is true only for complete, valid input/output usage (including measured zero).
+These validity checks also apply with Tokenomics enabled; the observation switch does not disable them.
+Model-based normalization rejects invalid counters recognized by any provider map; a preferred or fallback schema cannot hide them.
+The `OpenAI` processor forwards only counters present on the wire, so a prompt-only or usage-free response is never reported as measured zero.
+Missing, partial, malformed, or invalid usage is unknown, not zero. Request-outcome summaries carry the request's HTTP method.
+Companion labels mixed aggregates partial, leaves unknown chart gaps,
+uses `MatchedRoute` when raw paths are absent, and groups validated caller applications separately from users.
+
 <table>
 <tr>
 <td width="33%" valign="top">

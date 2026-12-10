@@ -257,6 +257,18 @@ public class RequestData : IDisposable, IAsyncDisposable
     }
     public int EvaluationSequence { get; set; } = 0;   
     public string EffectiveModel { get; set; } = "";
+    // Observation must never become routing or model-transformation state.
+    internal string ObservedModel { get; set; } = "";
+
+    internal void ObserveMetadata(ProxyConfig options, ReadOnlyMemory<byte> body)
+    {
+        if (options.TokenomicsEnable || !options.ObserveRequestMetadata) return;
+        ObservedModel = RequestTransformer.ParseModel(body).SourceModel ?? "";
+        TokenomicsSummary ??= new TokenomicsSummaryEvent { Type = EventType.Tokenomics, MID = MID, Method = Method };
+        if (ObservedModel.Length > 0) TokenomicsSummary["Model"] = ObservedModel;
+        else TokenomicsSummary.TryRemove("Model", out _);
+    }
+
     public LLMApiEnum EffectiveAPIName { get; set; } = LLMApiEnum.Unknown;
     public string OriginalModel { get; set; } = "";
     public LLMApiEnum OriginalAPIName { get; set; } = LLMApiEnum.Unknown;
