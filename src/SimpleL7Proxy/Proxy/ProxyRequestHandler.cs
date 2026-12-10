@@ -425,7 +425,7 @@ public partial class ProxyRequestHandler
 
                     // Populate final event data
                     _eventDataBuilder.PopulateFinalEventData(incomingRequest, lcontext);
-                    if (_options.TokenomicsEnable && incomingRequest.TokenomicsSummary != null)
+                    if ((_options.TokenomicsEnable || _options.ObserveRequestMetadata) && incomingRequest.TokenomicsSummary != null)
                     {
                         incomingRequest.TokenomicsSummary.PrepForFinalStats(
                             pr.StatusCode,
@@ -436,6 +436,11 @@ public partial class ProxyRequestHandler
                             incomingRequest.LifetimeBackendAttempts,
                             pr.UsageStats);
 
+                        if (!_options.TokenomicsEnable)
+                        {
+                            incomingRequest.TokenomicsSummary.TryRemove("EffectiveModel", out _);
+                            incomingRequest.TokenomicsSummary.TryRemove("Cost", out _);
+                        }
                     }
 
                     HealthCheckService.EnterState(_id, WorkerState.Cleanup);
@@ -484,7 +489,7 @@ public partial class ProxyRequestHandler
                     eventData.Type = EventType.Exception;
                     eventData.Exception = e;
 
-                    if (_options.TokenomicsEnable && incomingRequest.TokenomicsSummary != null)
+                    if ((_options.TokenomicsEnable || _options.ObserveRequestMetadata) && incomingRequest.TokenomicsSummary != null)
                     {
                         incomingRequest.TokenomicsSummary.PrepForExceptionStats(
                             HttpStatusCode.TooManyRequests, DateTime.UtcNow - incomingRequest.EnqueueTime, "Policy", false,
@@ -536,7 +541,7 @@ public partial class ProxyRequestHandler
                     eventData["Error"] = "Request Rejected";
                     eventData.Type = EventType.Tokenomics;
 
-                    if (_options.TokenomicsEnable && incomingRequest.TokenomicsSummary != null)
+                    if ((_options.TokenomicsEnable || _options.ObserveRequestMetadata) && incomingRequest.TokenomicsSummary != null)
                     {
                         incomingRequest.TokenomicsSummary.PrepForExceptionStats(
                             HttpStatusCode.Forbidden, DateTime.UtcNow - incomingRequest.EnqueueTime, "Policy", false,
@@ -662,7 +667,16 @@ public partial class ProxyRequestHandler
                 {
                     try
                     {
-                        if ( _options.TokenomicsEnable && incomingRequest.TokenomicsSummary != null)
+                        if (!_options.TokenomicsEnable && _options.ObserveRequestMetadata && !incomingRequest.Requeued &&
+                            incomingRequest.TokenomicsSummary is { } observed)
+                        {
+                            if (observed.GetValueOrDefault("RecordKind") != "RequestOutcome")
+                                observed.PrepForExceptionStats(eventData.Status, DateTime.UtcNow - incomingRequest.EnqueueTime,
+                                    "Policy", false, "", incomingRequest.BackendAttempts, incomingRequest.LifetimeBackendAttempts, "");
+                            observed.TryRemove("EffectiveModel", out _);
+                            observed.TryRemove("Cost", out _);
+                        }
+                        if ((_options.TokenomicsEnable || _options.ObserveRequestMetadata && !incomingRequest.Requeued) && incomingRequest.TokenomicsSummary != null)
                             incomingRequest.TokenomicsSummary.Emit();
 
                         // Dispose ProxyData to release HttpResponseMessage and body byte arrays.

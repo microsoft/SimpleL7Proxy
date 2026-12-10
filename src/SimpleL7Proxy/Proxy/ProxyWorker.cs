@@ -150,6 +150,8 @@ public class ProxyWorker : IConfigChangeSubscriber
                 if (pr.Headers["Request-Process-Duration"] is { } processDuration) context.Response.Headers["Request-Process-Duration"] = processDuration;
                 if (pr.Headers["Total-Latency"] is { } totalLatency) context.Response.Headers["Total-Latency"] = totalLatency;
                 if (_options.TokenomicsEnable && request.EffectiveModel is { Length: > 0 } model) request.EventData["Model"] = model;
+                if (!_options.TokenomicsEnable && _options.ObserveRequestMetadata && request.ObservedModel.Length > 0)
+                    request.EventData["Model"] = request.ObservedModel;
                 if (pr.Headers["x-backend-label"] is { } backendLabel) request.EventData["x-backend-label"] = backendLabel;
             }
 
@@ -306,6 +308,7 @@ public class ProxyWorker : IConfigChangeSubscriber
         ArgumentNullException.ThrowIfNull(request.Body, nameof(request.Body));
         ArgumentNullException.ThrowIfNull(request.Headers, nameof(request.Headers));
         ArgumentNullException.ThrowIfNull(request.Method, nameof(request.Method));
+        request.ObserveMetadata(_options, ReadOnlyMemory<byte>.Empty);
 
         _logger.LogDebug("[ProxyToBackEnd:{Guid}] Starting proxy attempt - Path: {Path}, Method: {Method}",
             request.Guid, request.Path, request.Method);
@@ -414,6 +417,10 @@ public class ProxyWorker : IConfigChangeSubscriber
                     //     var bodyString = System.Text.Encoding.UTF8.GetString(bodyBytes.Span);
                     //     _logger.LogInformation("[ValidateModel:{Guid}] Debug body: {BodyString}", request.Guid, bodyString);
                     // }
+                }
+                else if (!_options.TokenomicsEnable && _options.ObserveRequestMetadata)
+                {
+                    request.ObserveMetadata(_options, bodyBytes);
                 }
             }
             catch (OutOfMemoryException oomEx)
@@ -1573,6 +1580,13 @@ public class ProxyWorker : IConfigChangeSubscriber
                 {
 
                     processor.GetStats(request.EventData, proxyResponse.Headers);
+
+                    if (!_options.TokenomicsEnable && _options.ObserveRequestMetadata)
+                    {
+                        pr.UsageStats = LLMHandler.PopulateUsage(request.ObservedModel, request.EventData);
+                        request.EventData["UsageAvailable"] = pr.UsageStats.UsageAvailable ? "true" : "false";
+                        request.EventData["Usage.Available"] = request.EventData["UsageAvailable"];
+                    }
 
                     // submit stats to Tokenomics
                     if (_options.TokenomicsEnable &&

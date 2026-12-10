@@ -167,6 +167,8 @@ public class ProxyConfig
     // Tokenomics
     [ConfigOption("Tokenomics:Enable")]
     public bool TokenomicsEnable { get; set; } = true;
+    [ConfigOption("Logging:ObserveRequestMetadata", Mode = ConfigMode.Cold)]
+    public bool ObserveRequestMetadata { get; set; } = false;
     [ConfigOption("Tokenomics:Options")]
     public string TokenomicsOptions { get; set; } = new TokenomicsSettings().ToString();
     [ConfigOption("Tokenomics:MetricsServer")]
