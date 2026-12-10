@@ -375,7 +375,7 @@ public sealed partial class PolicyScenarioIntegrationTests
             }
 
             var backendCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            foreach (var line in File.ReadLines(eventLogPath))
+            foreach (var line in ReadSharedLines(eventLogPath))
             {
                 if (string.IsNullOrWhiteSpace(line))
                 {
@@ -542,7 +542,7 @@ public sealed partial class PolicyScenarioIntegrationTests
             {
                 try
                 {
-                    foreach (var line in File.ReadLines(eventLogPath).Reverse())
+                    foreach (var line in ReadSharedLines(eventLogPath).Reverse())
                     {
                         try
                         {
@@ -591,7 +591,7 @@ public sealed partial class PolicyScenarioIntegrationTests
         var attempts = new List<IteratorBackendAttempt>();
         try
         {
-            foreach (var line in File.ReadLines(eventLogPath))
+            foreach (var line in ReadSharedLines(eventLogPath))
             {
                 if (string.IsNullOrWhiteSpace(line))
                 {

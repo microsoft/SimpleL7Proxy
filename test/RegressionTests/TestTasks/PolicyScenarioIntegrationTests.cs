@@ -427,7 +427,7 @@ public sealed partial class PolicyScenarioIntegrationTests : IRegressionTestMeta
         }
 
         var events = new List<JsonElement>();
-        foreach (var line in File.ReadLines(eventLogPath))
+        foreach (var line in ReadSharedLines(eventLogPath))
         {
             if (string.IsNullOrWhiteSpace(line))
             {
@@ -637,6 +637,23 @@ public sealed partial class PolicyScenarioIntegrationTests : IRegressionTestMeta
         }
     }
 
+    // The proxy event logger and LoggedProcess keep these files open for writing. Windows refuses a
+    // FileShare.Read-only reader such as File.ReadLines until the writer closes, so share writes here.
+    private static IEnumerable<string> ReadSharedLines(string path)
+    {
+        using var reader = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+        while (reader.ReadLine() is { } line)
+        {
+            yield return line;
+        }
+    }
+
+    private static async Task<string> ReadSharedTextAsync(string path)
+    {
+        using var reader = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+        return await reader.ReadToEndAsync();
+    }
+
     private sealed class LoggedProcess : IAsyncDisposable
     {
         private readonly Process _process;
@@ -735,7 +752,7 @@ public sealed partial class PolicyScenarioIntegrationTests : IRegressionTestMeta
             {
                 if (path != null && File.Exists(path))
                 {
-                    builder.AppendLine(string.Join(Environment.NewLine, File.ReadLines(path).TakeLast(30)));
+                    builder.AppendLine(string.Join(Environment.NewLine, ReadSharedLines(path).TakeLast(30)));
                 }
             }
             return builder.ToString();

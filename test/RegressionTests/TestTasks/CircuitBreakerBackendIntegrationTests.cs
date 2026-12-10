@@ -280,7 +280,7 @@ public sealed partial class PolicyScenarioIntegrationTests
                 $"Client completed after {stopwatch.Elapsed.TotalMilliseconds:F0}ms; expected a queued retry delay.");
 
             var repeatedRequestKey = Guid.NewGuid().ToString("N");
-            var proxyLogBeforeRepeatedRequeues = await File.ReadAllTextAsync(proxyStdoutPath);
+            var proxyLogBeforeRepeatedRequeues = await ReadSharedTextAsync(proxyStdoutPath);
             var repeatedRequeueStopwatch = Stopwatch.StartNew();
             using var repeatedRequeueResponse = await client.GetAsync(
                 $"/retry-after-once?key={repeatedRequestKey}&retryAfterMs=50&failures=2");
@@ -293,7 +293,7 @@ public sealed partial class PolicyScenarioIntegrationTests
                 repeatedRequeueResponse.Headers.TryGetValues("Request-Requeue-Delay", out var cumulativeDelayHeaderValues),
                 "The response did not include cumulative Request-Requeue-Delay.");
 
-            var proxyLogAfterRepeatedRequeues = await File.ReadAllTextAsync(proxyStdoutPath);
+            var proxyLogAfterRepeatedRequeues = await ReadSharedTextAsync(proxyStdoutPath);
             var repeatedRequeueLog = proxyLogAfterRepeatedRequeues[proxyLogBeforeRepeatedRequeues.Length..];
             var repeatedDelayMatches = Regex.Matches(
                 repeatedRequeueLog,
@@ -559,7 +559,7 @@ public sealed partial class PolicyScenarioIntegrationTests
             {
                 if (File.Exists(path))
                 {
-                    log = await File.ReadAllTextAsync(path);
+                    log = await ReadSharedTextAsync(path);
                     if (log.Contains(expectedText, StringComparison.Ordinal))
                     {
                         return log;
@@ -619,7 +619,7 @@ public sealed partial class PolicyScenarioIntegrationTests
             {
                 try
                 {
-                    foreach (var line in File.ReadLines(eventLogPath))
+                    foreach (var line in ReadSharedLines(eventLogPath))
                     {
                         try
                         {

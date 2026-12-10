@@ -208,7 +208,7 @@ public sealed partial class PolicyScenarioIntegrationTests
             {
                 try
                 {
-                    foreach (var line in File.ReadLines(eventLogPath))
+                    foreach (var line in ReadSharedLines(eventLogPath))
                     {
                         try
                         {
