@@ -244,6 +244,31 @@ public sealed class AdmissionTests : IRegressionTestMetadata
     }
 
     [TestMethod]
+    [RegressionTestCase("admission-control", "A partly read body is never forwarded", "When a body read fails after consuming the stream, the request is refused in every mode before any other admission check.")]
+    public async Task ConsumedBodyFailure_RefusesInEveryMode()
+    {
+        AdmissionInput Failed(string? caller) => Input(caller, string.Empty) with
+        {
+            FailureStatus = 413,
+            FailureReason = "body_too_large",
+            FailureRefusesInAllModes = true
+        };
+
+        var observeNoPolicy = await Create("observe", policy: null).Controller.EvaluateAsync(Failed(CallerA));
+        var observeUnverified = await Create("observe", Policy(Scope(CallerA, "*", limits: null))).Controller.EvaluateAsync(Failed(null));
+        var observeUnread = await Create("observe", Policy(Scope(CallerA, "*", limits: null))).Controller.EvaluateAsync(
+            Input(CallerA, string.Empty) with { FailureStatus = 503, FailureReason = "admission_busy" });
+
+        Assert.IsTrue(observeNoPolicy.Refused);
+        Assert.AreEqual("body_too_large", observeNoPolicy.Reason);
+        Assert.AreEqual(413, observeNoPolicy.StatusCode);
+        Assert.IsTrue(observeUnverified.Refused);
+        Assert.AreEqual("body_too_large", observeUnverified.Reason);
+        Assert.IsFalse(observeUnread.Refused);
+        Assert.AreEqual("admission_busy", observeUnread.Reason);
+    }
+
+    [TestMethod]
     [RegressionTestCase("admission-control", "Admission settings load from environment variables", "Every admission setting is mapped from its environment variable so a deployment can enable admission without App Configuration.")]
     public void EnvironmentVariables_ConfigureAdmission()
     {
@@ -292,7 +317,7 @@ public sealed class AdmissionTests : IRegressionTestMetadata
     }
 
     [TestMethod]
-    [RegressionTestCase("admission-control", "Policy validation rejects ambiguous grants", "Unknown properties, unpriced dollar limits, user limits without a user attribute, duplicate scopes and non-GUID callers are rejected.")]
+    [RegressionTestCase("admission-control", "Policy validation rejects ambiguous grants", "Unknown properties, unpriced dollar limits, user limits without a user attribute, duplicate scopes, non-GUID callers and out-of-range estimation settings are rejected.")]
     public void PolicyValidation_RejectsInvalidDocuments()
     {
         string[] invalid =
@@ -303,6 +328,8 @@ public sealed class AdmissionTests : IRegressionTestMetadata
             Policy(Scope(CallerA, "*", limits: null) + "," + Scope(CallerA, "*", limits: null)),
             Policy(Scope("caller-a", "*", limits: null)),
             Policy(Scope(CallerA, "*", limits: null, operation: "NotAnApi")),
+            Policy(Scope(CallerA, "*", limits: null), estimation: "\"estimation\": { \"inputBytesPerToken\": 0.1 },"),
+            Policy(Scope(CallerA, "*", limits: null), estimation: "\"estimation\": { \"defaultMaxOutputTokens\": 1000000001 },"),
             Policy(string.Empty),
             "{ \"schema\": 1, \"version\": \"bad version\", \"scopes\": [" + Scope(CallerA, "*", limits: null) + "] }"
         ];
@@ -484,6 +511,8 @@ public sealed class AdmissionTests : IRegressionTestMetadata
         var gemini = AdmissionController.ParseBody(Encoding.UTF8.GetBytes("{\"contents\":[],\"generationConfig\":{\"maxOutputTokens\":64,\"candidateCount\":2}}"));
         var defaulted = await Create("enforce", Policy(Scope(CallerA, "*", limits: null), estimation: "\"estimation\": { \"defaultMaxOutputTokens\": 256 },"))
             .Controller.EvaluateAsync(Input(CallerA, "{\"model\":\"gpt-4o\"}"));
+        var defaultedChoices = await Create("enforce", Policy(Scope(CallerA, "*", limits: null), estimation: "\"estimation\": { \"defaultMaxOutputTokens\": 256 },"))
+            .Controller.EvaluateAsync(Input(CallerA, "{\"model\":\"gpt-4o\",\"n\":3}"));
 
         Assert.AreEqual("output_bound_required", missing.Reason);
         Assert.AreEqual("output_bound_exceeds_grant", tooLarge.Reason);
@@ -492,6 +521,37 @@ public sealed class AdmissionTests : IRegressionTestMetadata
         Assert.AreEqual(128L, gemini.OutputBound);
         Assert.IsFalse(defaulted.Refused);
         Assert.AreEqual(256L, defaulted.Ticket!.EstimatedOutputTokens);
+        Assert.AreEqual(768L, defaultedChoices.Ticket!.EstimatedOutputTokens);
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "Duplicate admission properties are refused", "A body that repeats the model, an output bound or a choice count is refused because backends may read a different value than admission.")]
+    public async Task DuplicateProperties_AreRefusedAsAmbiguous()
+    {
+        var (controller, ledger, _) = Create("enforce", Policy(Scope(CallerA, "*", limits: "\"hourlyTokens\": 100000", maxOutputTokens: 200)));
+        string[] bodies =
+        [
+            "{\"model\":\"gpt-4o\",\"max_tokens\":1,\"max_tokens\":null}",
+            "{\"model\":\"gpt-4o\",\"max_tokens\":1,\"max_completion_tokens\":1,\"max_completion_tokens\":5000}",
+            "{\"model\":\"gpt-4o\",\"model\":\"gpt-4.1\",\"max_tokens\":1}",
+            "{\"model\":\"gpt-4o\",\"max_tokens\":1,\"n\":1,\"n\":64}",
+            "{\"model\":\"gpt-4o\",\"generationConfig\":{\"maxOutputTokens\":1},\"generationConfig\":{}}",
+            "{\"model\":\"gpt-4o\",\"generationConfig\":{\"maxOutputTokens\":1,\"maxOutputTokens\":null}}"
+        ];
+
+        foreach (var body in bodies)
+        {
+            var result = await controller.EvaluateAsync(Input(CallerA, body));
+            Assert.AreEqual("request_ambiguous", result.Reason, body);
+            Assert.AreEqual(400, result.StatusCode, body);
+        }
+
+        var observed = await Create("observe", Policy(Scope(CallerA, "*", limits: null, maxOutputTokens: 200)))
+            .Controller.EvaluateAsync(Input(CallerA, bodies[0]));
+
+        Assert.AreEqual(0, ledger.ReservationCount);
+        Assert.IsFalse(observed.Refused);
+        Assert.AreEqual("request_ambiguous", observed.Reason);
     }
 
     [TestMethod]
@@ -602,7 +662,9 @@ public sealed class AdmissionTests : IRegressionTestMetadata
             Encoding.UTF8.GetByteCount(body),
             info.OutputBound,
             info.OutputBoundInvalid,
-            user);
+            user,
+            Choices: info.Choices,
+            Ambiguous: info.Ambiguous);
     }
 
     private static string Body(string model, int maxTokens) =>

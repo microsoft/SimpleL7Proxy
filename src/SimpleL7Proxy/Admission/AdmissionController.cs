@@ -1,9 +1,11 @@
 using System.Buffers;
 using System.Net;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading.Channels;
 using Microsoft.Extensions.Options;
 using SharedParser.Tokenomics.LLM.Usage;
 using SimpleL7Proxy.Config;
@@ -25,7 +27,9 @@ internal sealed record AdmissionInput(
     string? UserAttribute,
     int? FailureStatus = null,
     string? FailureReason = null,
-    bool FailureRefusesInAllModes = false);
+    bool FailureRefusesInAllModes = false,
+    long? Choices = null,
+    bool Ambiguous = false);
 
 /// <summary>Outcome of one admission decision.</summary>
 public sealed record AdmissionResult(
@@ -80,6 +84,9 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
     private readonly bool _allowEphemeralLedger;
     private readonly int _maxBodyBytes;
     private readonly TimeSpan _bodyReadTimeout;
+    private readonly int _maxConcurrentBodyReads;
+    private readonly ConditionalWeakTable<HttpListenerContext, BufferedBody> _bufferedBodies = new();
+    private int _bodyReadsInFlight;
     private volatile AdmissionPolicy? _policy;
 
     public AdmissionController(
@@ -106,6 +113,7 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
         _maxBodyBytes = options.AdmissionMaxBodyBytes > 0 ? options.AdmissionMaxBodyBytes : DefaultMaxBodyBytes;
         _bodyReadTimeout = TimeSpan.FromMilliseconds(
             options.AdmissionBodyReadTimeoutMs > 0 ? options.AdmissionBodyReadTimeoutMs : DefaultBodyReadTimeoutMs);
+        _maxConcurrentBodyReads = Math.Max(1, options.MaxQueueLength);
 
         if (!Enabled)
         {
@@ -250,7 +258,9 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
             userHeader is null ? null : rd.Headers?[userHeader],
             body.FailureStatus,
             body.FailureReason,
-            body.RefusesInAllModes);
+            body.RefusesInAllModes,
+            info.Choices,
+            info.Ambiguous);
 
         var result = await EvaluateAsync(input).ConfigureAwait(false);
         rd.Admission = result.Ticket;
@@ -296,6 +306,12 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
             return Refuse(503, "admission_mode_invalid", version, inAllModes: true);
         }
 
+        // A failed read has consumed part of the body, so the request cannot be forwarded in any mode.
+        if (input.FailureReason is not null && input.FailureRefusesInAllModes)
+        {
+            return Refuse(input.FailureStatus ?? 400, input.FailureReason, version, inAllModes: true);
+        }
+
         if (policy is null)
         {
             return Refuse(503, "policy_unavailable", null);
@@ -310,6 +326,11 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
         if (input.FailureReason is not null)
         {
             return Refuse(input.FailureStatus ?? 400, input.FailureReason, version, input.FailureRefusesInAllModes);
+        }
+
+        if (input.Ambiguous)
+        {
+            return Refuse(400, "request_ambiguous", version);
         }
 
         string? observed = null;
@@ -350,7 +371,7 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
         }
         else if (maxOutput is null && policy.DefaultMaxOutputTokens is { } assumed)
         {
-            outputTokens = assumed;
+            outputTokens = assumed * (input.Choices ?? 1);
         }
         else
         {
@@ -782,6 +803,8 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
         long? maxOutput = null;
         long? choices = null;
         var invalid = false;
+        var ambiguous = false;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         try
         {
             var reader = new Utf8JsonReader(body, new JsonReaderOptions { MaxDepth = 256 });
@@ -794,6 +817,13 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
             {
                 var name = reader.GetString();
                 reader.Read();
+                // Backends differ on which duplicate wins, so any duplicate of a property admission reads is refused.
+                if (name is "model" or "max_tokens" or "max_completion_tokens" or "max_output_tokens" or "n" or "generationConfig" &&
+                    !seen.Add(name))
+                {
+                    ambiguous = true;
+                }
+
                 switch (name)
                 {
                     case "model":
@@ -819,10 +849,16 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
                         break;
 
                     case "generationConfig" when reader.TokenType == JsonTokenType.StartObject:
+                        var nestedSeen = new HashSet<string>(StringComparer.Ordinal);
                         while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
                         {
                             var nested = reader.GetString();
                             reader.Read();
+                            if (nested is "maxOutputTokens" or "candidateCount" && !nestedSeen.Add(nested))
+                            {
+                                ambiguous = true;
+                            }
+
                             if (nested == "maxOutputTokens")
                             {
                                 ReadBound(ref reader, ref maxOutput, ref invalid, minimum: 1, maximum: MaxOutputBound);
@@ -851,7 +887,7 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
         }
 
         long? bound = maxOutput is { } output ? output * (choices ?? 1) : null;
-        return new AdmissionBodyInfo(model, bound, invalid);
+        return new AdmissionBodyInfo(model, bound, invalid, choices, ambiguous);
 
         static void ReadBound(ref Utf8JsonReader reader, ref long? target, ref bool invalid, long minimum, long maximum)
         {
@@ -1032,6 +1068,17 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
             return new BodyReadResult(cached, cached.Length);
         }
 
+        if (rd.Context is { } context && _bufferedBodies.TryGetValue(context, out var buffered))
+        {
+            _bufferedBodies.Remove(context);
+            if (buffered.Result.FailureReason is null)
+            {
+                rd.BodyBytes = buffered.Result.Bytes;
+            }
+
+            return buffered.Result;
+        }
+
         if (rd.Body is null)
         {
             return new BodyReadResult(ReadOnlyMemory<byte>.Empty, 0);
@@ -1044,7 +1091,73 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
             return new BodyReadResult(ReadOnlyMemory<byte>.Empty, declared, 413, "body_too_large");
         }
 
-        var enforceCap = Mode == AdmissionMode.Enforce || !_modeValid;
+        var result = await ReadStreamAsync(rd.Body, declared).ConfigureAwait(false);
+        if (result.FailureReason is null)
+        {
+            rd.BodyBytes = result.Bytes;
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// True when admission needs the request body and it can be read within <c>AdmissionMaxBodyBytes</c>.
+    /// The server reads such bodies with <see cref="TryBufferBody"/> so the accept loop never waits on a client upload.
+    /// </summary>
+    public bool RequiresBodyBuffer(HttpListenerContext context) =>
+        Enabled &&
+        context.Request.HasEntityBody &&
+        context.Request.ContentLength64 <= _maxBodyBytes;
+
+    /// <summary>
+    /// Reads the request body on a background task and writes the context to <paramref name="ready"/> when
+    /// the read ends. Returns false without reading when the in-flight read limit is reached; admission then
+    /// refuses the request with <c>admission_busy</c>, or in observe mode forwards the unread body.
+    /// </summary>
+    public bool TryBufferBody(HttpListenerContext context, ChannelWriter<HttpListenerContext> ready)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(ready);
+        if (Interlocked.Increment(ref _bodyReadsInFlight) > _maxConcurrentBodyReads)
+        {
+            Interlocked.Decrement(ref _bodyReadsInFlight);
+            _bufferedBodies.AddOrUpdate(
+                context,
+                new BufferedBody(new BodyReadResult(ReadOnlyMemory<byte>.Empty, 0, 503, "admission_busy")));
+            return false;
+        }
+
+        _ = Task.Run(() => BufferBodyAsync(context, ready));
+        return true;
+    }
+
+    private async Task BufferBodyAsync(HttpListenerContext context, ChannelWriter<HttpListenerContext> ready)
+    {
+        try
+        {
+            var result = await ReadStreamAsync(context.Request.InputStream, context.Request.ContentLength64).ConfigureAwait(false);
+            _bufferedBodies.AddOrUpdate(context, new BufferedBody(result));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("Admission could not buffer the request body ({ErrorType}).", ex.GetType().Name);
+            _bufferedBodies.AddOrUpdate(
+                context,
+                new BufferedBody(new BodyReadResult(ReadOnlyMemory<byte>.Empty, 0, 400, "body_read_failed", RefusesInAllModes: true)));
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _bodyReadsInFlight);
+            if (!ready.TryWrite(context))
+            {
+                _bufferedBodies.Remove(context);
+                context.Response.Abort();
+            }
+        }
+    }
+
+    private async Task<BodyReadResult> ReadStreamAsync(Stream body, long declared)
+    {
         var chunk = ArrayPool<byte>.Shared.Rent(81920);
         using var timeout = new CancellationTokenSource(_bodyReadTimeout);
         try
@@ -1052,21 +1165,20 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
             using var buffer = new MemoryStream(declared > 0 ? (int)declared : 0);
             while (true)
             {
-                var read = await rd.Body.ReadAsync(chunk.AsMemory(), timeout.Token).AsTask().WaitAsync(timeout.Token).ConfigureAwait(false);
+                var read = await body.ReadAsync(chunk.AsMemory(), timeout.Token).AsTask().WaitAsync(timeout.Token).ConfigureAwait(false);
                 if (read == 0)
                 {
                     break;
                 }
 
                 buffer.Write(chunk, 0, read);
-                if (enforceCap && buffer.Length > _maxBodyBytes)
+                if (buffer.Length > _maxBodyBytes)
                 {
                     return new BodyReadResult(ReadOnlyMemory<byte>.Empty, buffer.Length, 413, "body_too_large", RefusesInAllModes: true);
                 }
             }
 
             var bytes = buffer.ToArray();
-            rd.BodyBytes = bytes;
             return new BodyReadResult(bytes, bytes.Length);
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested)
@@ -1083,6 +1195,8 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
             ArrayPool<byte>.Shared.Return(chunk);
         }
     }
+
+    private sealed record BufferedBody(BodyReadResult Result);
 
     private static string ReservationIdFor(RequestData rd) =>
         rd.Guid != Guid.Empty ? rd.Guid.ToString("D") : rd.MID;
@@ -1181,4 +1295,9 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
     private static partial Regex SafeLabelPattern();
 }
 
-internal readonly record struct AdmissionBodyInfo(string? Model, long? OutputBound, bool OutputBoundInvalid);
+internal readonly record struct AdmissionBodyInfo(
+    string? Model,
+    long? OutputBound,
+    bool OutputBoundInvalid,
+    long? Choices = null,
+    bool Ambiguous = false);
