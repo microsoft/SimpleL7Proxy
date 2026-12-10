@@ -88,7 +88,7 @@ public sealed class TokenomicsReplayTests {
         Assert.IsFalse(priced.ConnectSpendPoints);
 
         var widget = new CompanionApp.Components.Widgets.Tokenomics.TokenomicsUsersTableWidget();
-        Microsoft.AspNetCore.Components.ParameterView.FromDictionary(new Dictionary<string, object> { ["Snapshot"] = priced })
+        Microsoft.AspNetCore.Components.ParameterView.FromDictionary(new Dictionary<string, object?> { ["Snapshot"] = priced })
             .SetParameterProperties(widget);
         using var builder = new Microsoft.AspNetCore.Components.Rendering.RenderTreeBuilder();
         typeof(CompanionApp.Components.Widgets.Tokenomics.TokenomicsUsersTableWidget)
