@@ -21,7 +21,7 @@ public static class LLMHandler
 
         var fieldSnapshot = fields as IReadOnlyList<KeyValuePair<string, string>> ?? fields.ToArray();
 
-        if (!TryGetUsage(provider, fieldSnapshot, out var usage))
+        if (!TryGetUsage(provider, fieldSnapshot, out var usage, out _))
         {
             return new LLMStats();
         }
@@ -102,13 +102,21 @@ public static class LLMHandler
 
         var detectedProvider = ModelMap.GetUsageProvider(model);
 
-        if (detectedProvider != UsageProvider.Unknown &&
-            TryGetUsage(
+        if (detectedProvider != UsageProvider.Unknown)
+        {
+            if (TryGetUsage(
                 detectedProvider,
                 fieldSnapshot,
-                out usage))
-        {
-            return true;
+                out usage,
+                out var invalid))
+            {
+                return true;
+            }
+
+            if (invalid)
+            {
+                return false;
+            }
         }
 
         foreach (var provider in Enum.GetValues<UsageProvider>())
@@ -119,9 +127,14 @@ public static class LLMHandler
                 continue;
             }
 
-            if (TryGetUsage(provider, fieldSnapshot, out usage))
+            if (TryGetUsage(provider, fieldSnapshot, out usage, out var invalid))
             {
                 return true;
+            }
+
+            if (invalid)
+            {
+                return false;
             }
         }
 
@@ -132,15 +145,20 @@ public static class LLMHandler
     private static bool TryGetUsage(
         UsageProvider provider,
         IReadOnlyList<KeyValuePair<string, string>> fields,
-        out UsageResult usage)
+        out UsageResult usage,
+        out bool invalid)
     {
         usage = default;
+        invalid = false;
 
         if (fields.Any(field =>
             field.Key.Equals("Usage.ParseError", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(field.Value) ||
             field.Key.Equals("Usage.Available", StringComparison.OrdinalIgnoreCase) &&
                 bool.TryParse(field.Value, out var available) && !available))
+        {
+            invalid = true;
             return false;
+        }
 
         if (!ModelMap.TryGetUsageFields(provider, out var fieldMap))
         {
@@ -152,7 +170,11 @@ public static class LLMHandler
         if (fields.Any(field => paths.Any(path => MatchesPath(field.Key, path)) &&
             (!long.TryParse(field.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) ||
                 value < 0 || value > int.MaxValue)))
+        {
+            // A different provider must not reinterpret invalid mapped counters as valid usage.
+            invalid = true;
             return false;
+        }
 
         var promptFound = TryReadMaximum( fields, fieldMap.PromptTokens, out var promptTokens);
         var cachedFound = TryReadMaximum( fields, fieldMap.CachedTokens, out var cachedTokens);
@@ -183,7 +205,10 @@ public static class LLMHandler
 
         if (cachedTokens > promptTokens || promptTokens > int.MaxValue || completionTokens > int.MaxValue ||
             totalTokens > int.MaxValue)
+        {
+            invalid = true;
             return false;
+        }
 
         usage = new UsageResult( provider, promptTokens, cachedTokens, completionTokens, totalTokens,
             reasoningTokens, cacheCreationTokens);

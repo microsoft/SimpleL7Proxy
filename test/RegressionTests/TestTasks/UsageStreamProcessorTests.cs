@@ -225,6 +225,31 @@ public sealed class UsageStreamProcessorTests
         Assert.AreEqual(available, LLMHandler.PopulateUsage("gpt-4o", stats).UsageAvailable);
     }
 
+    [TestMethod]
+    [DataRow(-1, false)]
+    [DataRow(11, false)]
+    [DataRow(2, true)]
+    public void ResponsesUsage_InvalidCacheCannotFallBackToAnotherProvider(int cachedTokens, bool available)
+    {
+        var fields = new Dictionary<string, string> {
+            ["Usage.Input_Tokens"] = "10",
+            ["Usage.Output_Tokens"] = "2",
+            ["Usage.Input_Tokens_Details.Cached_Tokens"] = cachedTokens.ToString(System.Globalization.CultureInfo.InvariantCulture)
+        };
+        foreach (var model in new[] { "gpt-4o", "gemini-2.5-pro", "unknown-model" })
+        {
+            var usage = LLMHandler.PopulateUsage(model, fields);
+            Assert.AreEqual(available, usage.UsageAvailable, model);
+            if (available)
+            {
+                Assert.AreEqual(UsageProvider.OpenAI, usage.Provider, model);
+                Assert.AreEqual(10, usage.InputTokens, model);
+                Assert.AreEqual(2, usage.OutputTokens, model);
+                Assert.AreEqual(cachedTokens, usage.CachedTokens, model);
+            }
+        }
+    }
+
     private static async Task<(string Output, Dictionary<string, string> Stats)> ProcessAsync(
         IStreamProcessor processor,
         string responseBody)

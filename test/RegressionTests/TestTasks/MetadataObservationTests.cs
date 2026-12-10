@@ -56,9 +56,21 @@ public sealed class MetadataObservationTests {
         Assert.AreEqual("false", projected["UsageAvailable"]);
         Assert.IsFalse(projected.ContainsKey("InputTokens") || projected.ContainsKey("OutputTokens"));
         Assert.IsFalse(string.Join("|", projected.Values).Contains("private-sentinel"));
-        Assert.IsFalse(new EventExportPolicy().Project(summary).ContainsKey("Model"));
+        summary.PrepForFinalStats(HttpStatusCode.OK, TimeSpan.FromMilliseconds(10), "", "", 1, 1,
+            new LLMStats { UsageAvailable = true, InputTokens = 10, OutputTokens = 2 });
+        var noModelLabels = new EventExportPolicy().Project(summary);
+        Assert.IsFalse(noModelLabels.ContainsKey("Model"));
+        Assert.AreEqual("true", noModelLabels["UsageAvailable"]);
+        Assert.AreEqual("10", noModelLabels["InputTokens"]);
+        Assert.AreEqual("2", noModelLabels["OutputTokens"]);
         request.ObserveMetadata(options, Encoding.UTF8.GetBytes("""{"model":"unknown-model"}"""));
-        Assert.IsFalse(new EventExportPolicy(options).Project(summary).ContainsKey("Model"));
+        var unknownModel = new EventExportPolicy(options).Project(summary);
+        Assert.IsFalse(unknownModel.ContainsKey("Model"));
+        Assert.AreEqual("true", unknownModel["UsageAvailable"]);
+        Assert.AreEqual("10", unknownModel["InputTokens"]);
+        Assert.AreEqual("2", unknownModel["OutputTokens"]);
+        request.ObserveMetadata(options, Encoding.UTF8.GetBytes("""{"messages":[]}"""));
+        Assert.IsFalse(summary.ContainsKey("Model"));
     }
 
     [TestMethod]
