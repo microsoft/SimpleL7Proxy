@@ -27,7 +27,6 @@ Choose a usage-capable backend processor to observe provider counts; observation
 `UsageAvailable` is true only for complete, valid input/output usage (including measured zero).
 Missing, partial, malformed, or invalid usage is unknown, not zero. Companion labels mixed aggregates partial, leaves unknown chart gaps,
 uses `MatchedRoute` when raw paths are absent, and groups validated caller applications separately from users.
-Keep `AdmissionMode=off` unless admission enforcement has been independently qualified.
 
 <table>
 <tr>

@@ -136,10 +136,23 @@ public static class LLMHandler
     {
         usage = default;
 
+        if (fields.Any(field =>
+            field.Key.Equals("Usage.ParseError", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(field.Value) ||
+            field.Key.Equals("Usage.Available", StringComparison.OrdinalIgnoreCase) &&
+                bool.TryParse(field.Value, out var available) && !available))
+            return false;
+
         if (!ModelMap.TryGetUsageFields(provider, out var fieldMap))
         {
             return false;
         }
+
+        var paths = fieldMap.PromptTokens.Concat(fieldMap.CompletionTokens).Concat(fieldMap.CachedTokens)
+            .Concat(fieldMap.TotalTokens).Concat(fieldMap.ReasoningTokens).Concat(fieldMap.CacheCreationTokens);
+        if (fields.Any(field => paths.Any(path => MatchesPath(field.Key, path)) &&
+            (!long.TryParse(field.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) ||
+                value < 0 || value > int.MaxValue)))
+            return false;
 
         var promptFound = TryReadMaximum( fields, fieldMap.PromptTokens, out var promptTokens);
         var cachedFound = TryReadMaximum( fields, fieldMap.CachedTokens, out var cachedTokens);
@@ -148,7 +161,7 @@ public static class LLMHandler
         var reasoningFound = TryReadMaximum( fields, fieldMap.ReasoningTokens,out var reasoningTokens);
         var cacheCreationFound = TryReadMaximum( fields, fieldMap.CacheCreationTokens, out var cacheCreationTokens);
 
-        if (!promptFound && !cachedFound && !completionFound && !totalFound && !reasoningFound && !cacheCreationFound)
+        if (!promptFound || !completionFound)
         {
             return false;
         }
@@ -167,6 +180,10 @@ public static class LLMHandler
         {
             totalTokens = promptTokens + completionTokens;
         }
+
+        if (cachedTokens > promptTokens || promptTokens > int.MaxValue || completionTokens > int.MaxValue ||
+            totalTokens > int.MaxValue)
+            return false;
 
         usage = new UsageResult( provider, promptTokens, cachedTokens, completionTokens, totalTokens,
             reasoningTokens, cacheCreationTokens);
@@ -191,7 +208,7 @@ public static class LLMHandler
                         field.Value,
                         NumberStyles.Integer,
                         CultureInfo.InvariantCulture,
-                        out var parsedValue))
+                        out var parsedValue) || parsedValue < 0 || parsedValue > int.MaxValue)
                 {
                     continue;
                 }
