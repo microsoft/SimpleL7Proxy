@@ -159,7 +159,7 @@ public class Server : BackgroundService, IConfigChangeSubscriber
 
         InitVars();
 
-        var _listeningUrl = $"http://+:{_options.Port}/";
+        var _listeningUrl = ProxyConfig.ListenerPrefix(_options.ListenerHost, _options.Port);
 
         _httpListener = new HttpListener();
         _httpListener.Prefixes.Add(_listeningUrl);

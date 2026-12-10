@@ -463,6 +463,33 @@ public sealed class IncomingAuthValidatorTests : IRegressionTestMetadata
             ConfigParser.ApplyEnv(new() { ["DebugCallerAppIds"] = $"{AppA},*" }, new()));
     }
 
+    [TestMethod]
+    public async Task ListenerHostPreservesWildcardDefaultAndBindsOnlyExplicitLiterals() {
+        var defaults = ConfigParser.ApplyEnv(new() { ["ListenerHost"] = " " }, new());
+        Assert.AreEqual("http://+:8000/", ProxyConfig.ListenerPrefix(defaults.ListenerHost, defaults.Port));
+        Assert.AreEqual("http://[::1]:8000/", ProxyConfig.ListenerPrefix("::1", 8000));
+        using (var ipv6 = new HttpListener()) ipv6.Prefixes.Add(ProxyConfig.ListenerPrefix("::1", 8000));
+        foreach (var invalid in new[] { "example.invalid", "[::1]", "fe80::1%2", "127.1", "0177.0.0.1", "127.0.0.1:80", "http://127.0.0.1" })
+            Assert.ThrowsException<FormatException>(() => ConfigParser.ApplyEnv(new() { ["ListenerHost"] = invalid }, new()), invalid);
+
+        var probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        var loopback = ConfigParser.ApplyEnv(new() { ["ListenerHost"] = "127.0.0.1", ["Port"] = port.ToString() }, new());
+        using var listener = new HttpListener();
+        listener.Prefixes.Add(ProxyConfig.ListenerPrefix(loopback.ListenerHost, loopback.Port));
+        listener.Start();
+        var served = Task.Run(async () => {
+            var context = await listener.GetContextAsync();
+            context.Response.StatusCode = (int)HttpStatusCode.NoContent;
+            context.Response.Close();
+        });
+        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        Assert.AreEqual(HttpStatusCode.NoContent, (await client.GetAsync($"http://127.0.0.1:{port}/")).StatusCode);
+        await served.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
     private static IncomingAuthValidator CreateOAuthValidator()
     {
         var validator = new IncomingAuthValidator();

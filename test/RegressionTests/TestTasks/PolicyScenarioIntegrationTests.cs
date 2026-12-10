@@ -318,6 +318,7 @@ public sealed partial class PolicyScenarioIntegrationTests : IRegressionTestMeta
                 Environment.GetEnvironmentVariable(setting.Key) ?? setting.Value;
         }
         startInfo.Environment["Port"] = proxyPort.ToString(CultureInfo.InvariantCulture);
+        startInfo.Environment["ListenerHost"] = "127.0.0.1";
         startInfo.Environment["LOGFILE_NAME"] = eventLogPath;
         startInfo.Environment["Timeout"] = (settings.RequestTimeoutSeconds * 1000).ToString(CultureInfo.InvariantCulture);
         return startInfo;

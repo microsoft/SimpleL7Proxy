@@ -43,6 +43,7 @@ public static class ConfigParser
         ("DisallowedHeaders", "DisallowedHeaders"),
         ("EnvPluginClass", "EnvPluginClass"),
         ("HealthProbeSidecar", "HealthProbeSidecar"),
+        ("ListenerHost", "ListenerHost"),
         ("LoadBalanceMode", "LoadBalanceMode"),
         ("LogAllRequestHeaders", "LogAllRequestHeaders"),
         ("LogAllRequestHeadersExcept", "LogAllRequestHeadersExcept"),

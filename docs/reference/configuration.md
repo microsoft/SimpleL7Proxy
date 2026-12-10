@@ -46,6 +46,7 @@ These settings determine how many requests the proxy can handle simultaneously a
 |---|---|---|---|
 | <small>`Server:AuthProviderClass`</small> | <small>`AuthProviders`</small> | <small>`Auth.AzureProvider`</small> | Comma-separated token-provider type names registered at startup. Cold setting; changes require a restart. |
 | <small><a id="server-port"></a>`Server:Port`</small> | <small>`Port`</small> | `8000`</small> | The container port the proxy listens on. |
+| <small>`Server:ListenerHost`</small> | <small>`ListenerHost`</small> | `+`</small> | HTTP listener host. Leave unset (or empty) in containers to listen on all interfaces. Accepts `+`, `*`, `localhost`, or a canonical IPv4/IPv6 literal such as `127.0.0.1` or `::1` (no brackets or scope). Any other value fails startup. Cold setting. |
 | <small><a id="server-workers"></a>`Server:Workers`</small> | <small>`Workers`</small> | `10`</small> | The number of concurrent workers. |
 | <small><a id="server-max-queue-length"></a>`Server:MaxQueueLength`</small> | <small>`MaxQueueLength`</small> | `1000`</small> | Maximum number of backlogged requests. |
 | <small>`Server:TerminationGracePeriodSeconds`</small> | <small>`TerminationGracePeriodSeconds`</small> | `30`</small> | Gives endpoints time to drain in-flight requests during shutdown. |

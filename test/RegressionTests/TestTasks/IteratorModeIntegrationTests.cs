@@ -688,6 +688,7 @@ public sealed partial class PolicyScenarioIntegrationTests
             startInfo.Environment[setting.Key] = ExpandBackendPorts(setting.Value, backendPorts);
         }
         startInfo.Environment["Port"] = proxyPort.ToString(CultureInfo.InvariantCulture);
+        startInfo.Environment["ListenerHost"] = "127.0.0.1";
         startInfo.Environment["LOGFILE_NAME"] = eventLogPath;
         return startInfo;
     }

@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
 using SimpleL7Proxy.Backend;
 using SimpleL7Proxy.Backend.Iterators;
@@ -292,6 +294,24 @@ public class ProxyConfig
     public string RequestPreprocessorPlugins { get; set; } = "";
     [ConfigOption("Server:Port", Mode = ConfigMode.Cold)]
     public int Port { get; set; } = 8000;
+    /// <summary>HttpListener host: <c>+</c> (default, all interfaces), <c>*</c>, <c>localhost</c>, or a canonical IPv4/IPv6 literal.</summary>
+    [ConfigOption("Server:ListenerHost", Mode = ConfigMode.Cold)]
+    public string ListenerHost { get; set; } = "+";
+
+    /// <summary>
+    /// Builds the HttpListener prefix for <paramref name="host"/> and <paramref name="port"/>.
+    /// Throws <see cref="FormatException"/> for hosts outside the supported set instead of widening to a wildcard.
+    /// </summary>
+    public static string ListenerPrefix(string host, int port)
+    {
+        if (host is "+" or "*" || string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase))
+            return $"http://{host}:{port}/";
+        if (IPAddress.TryParse(host, out var ip) &&
+            (ip.AddressFamily != AddressFamily.InterNetworkV6 || ip.ScopeId == 0) &&
+            string.Equals(ip.ToString(), host, StringComparison.OrdinalIgnoreCase))
+            return ip.AddressFamily == AddressFamily.InterNetworkV6 ? $"http://[{ip}]:{port}/" : $"http://{ip}:{port}/";
+        throw new FormatException("ListenerHost must be '+', '*', 'localhost', or a canonical IPv4/IPv6 literal without brackets or scope.");
+    }
     /// <summary>How often (in seconds) to run cleanup of stale shared iterators.</summary>
     [ConfigOption("Server:SharedIteratorCleanupIntervalSeconds", Mode = ConfigMode.Cold)]
     public int SharedIteratorCleanupIntervalSeconds { get; set; } = 30;
@@ -504,6 +524,8 @@ public class ProxyConfig
         if (propertyName == nameof(DebugCallerAppIds) && resolved is List<string> ids &&
             ids.Any(id => !Guid.TryParseExact(id, "D", out var parsed) || parsed == Guid.Empty))
             throw new FormatException("DebugCallerAppIds must contain only nonempty, hyphenated application GUIDs.");
+        if (propertyName == nameof(ListenerHost) && resolved is string listenerHost)
+            _ = ListenerPrefix(listenerHost, Port);
 
         prop.SetValue(this, resolved);
         if (string.Equals(propertyName, nameof(RequiredHeaders), StringComparison.Ordinal))
