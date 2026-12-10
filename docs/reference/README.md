@@ -31,6 +31,7 @@ Look up exact configuration, protocol, health, and runtime behavior.
 - [Backend Log](backend-log.md)
 - [Storage Blob Configuration](storage-blob-config.md)
 - [Security](security.md)
+- [Admission Limits and Budgets](admission-limits-budgets.md)
 
 > [!NOTE]
 > [`../../taxonomy/concepts.json`](../../taxonomy/concepts.json) is authoritative for machine-readable defaults, units, relationships, statuses, and protocol headers.

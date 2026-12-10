@@ -1,0 +1,672 @@
+using System.Net;
+using System.Text;
+using Microsoft.Extensions.Logging.Abstractions;
+using SharedParser.Tokenomics.LLM.Usage;
+using SimpleL7Proxy.Admission;
+using SimpleL7Proxy.Config;
+using SimpleL7Proxy.Events;
+using SimpleL7Proxy.Proxy;
+
+namespace SimpleL7Proxy.Test;
+
+[TestClass]
+public sealed class AdmissionTests : IRegressionTestMetadata
+{
+    private const string CallerA = "11111111-1111-4111-8111-111111111111";
+    private const string CallerB = "22222222-2222-4222-8222-222222222222";
+    private const string ChatPath = "/v1/chat/completions";
+    private const string Chat = "OpenAIChatCompletions";
+
+    public IReadOnlyDictionary<string, RegressionFeature> RegressionFeatures { get; } =
+        new Dictionary<string, RegressionFeature>
+        {
+            ["admission-control"] = new(
+                "Security",
+                "Admission token limits and dollar budgets",
+                "Ensures post-authentication admission refuses over-limit, unpriced or unverifiable requests before queueing and settles reservations conservatively.")
+        };
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "Disabled admission leaves requests unchanged", "With Admission:Mode off, no policy, ledger or verified caller is required and no admission state or event is produced.")]
+    public async Task Off_AdmitAndWorkerHooksAreNoOps()
+    {
+        Assert.IsTrue(AdmissionController.TryParseMode("", out var mode));
+        Assert.AreEqual(AdmissionMode.Off, mode);
+        Assert.AreEqual("off", new ProxyConfig().AdmissionMode);
+
+        var (controller, _, events) = Create("off", policy: null, ledger: new UnavailableAdmissionLedger("down"));
+        using var rd = Request(caller: null, Body("gpt-4o", 100));
+
+        await controller.AdmitAsync(rd, verifiedCallerAppId: null);
+        await controller.BeforeDispatchAsync(rd);
+        controller.EndAttempt(rd, null, false);
+        await controller.SettleFromResponseAsync(rd, 200);
+        await controller.CompleteAsync(rd);
+
+        Assert.IsFalse(controller.Enabled);
+        Assert.IsNull(rd.Admission);
+        Assert.IsFalse(rd.EventData.ContainsKey("S7P-Admission-Decision"));
+        Assert.AreEqual(0, events.Count);
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "Token limit refuses at admission", "Once an hourly token limit is reserved, the next request is refused with 429 token_limit_exceeded before it can be queued.")]
+    public async Task Enforce_TokenLimitReached_RefusesBeforeQueue()
+    {
+        var body = Body("gpt-4o", 60);
+        var perRequest = Estimate(body, 60);
+        var policy = Policy(Scope(CallerA, "gpt-4o", limits: $"\"hourlyTokens\": {perRequest * 2}"));
+        var (controller, ledger, _) = Create("enforce", policy);
+
+        using var first = Request(CallerA, body);
+        using var second = Request(CallerA, body);
+        using var third = Request(CallerA, body);
+        await controller.AdmitAsync(first, CallerA);
+        await controller.AdmitAsync(second, CallerA);
+        var refused = await Assert.ThrowsExceptionAsync<ProxyErrorException>(() => controller.AdmitAsync(third, CallerA));
+
+        Assert.AreEqual((HttpStatusCode)429, refused.StatusCode);
+        Assert.AreEqual(ProxyErrorException.ErrorType.Rejected, refused.Type);
+        Assert.AreEqual("Admission denied: token_limit_exceeded", refused.Message);
+        Assert.IsNull(third.Admission);
+        Assert.AreEqual("deny", third.EventData["S7P-Admission-Decision"]);
+        Assert.AreEqual("v1", third.EventData["S7P-Admission-Policy-Version"]);
+        Assert.AreEqual(perRequest * 2, Usage(ledger, CallerA, "gpt-4o").Tokens);
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "Parallel admissions cannot overshoot", "Concurrent reservations against one key admit exactly the requests that fit under the limit.")]
+    public async Task Enforce_ConcurrentReservations_NeverOvershootLimit()
+    {
+        var body = Body("gpt-4o", 60);
+        var perRequest = Estimate(body, 60);
+        const long limit = 1000;
+        var (controller, ledger, _) = Create("enforce", Policy(Scope(CallerA, "gpt-4o", limits: $"\"hourlyTokens\": {limit}")));
+
+        var results = await Task.WhenAll(Enumerable.Range(0, 64).Select(_ =>
+            Task.Run(() => controller.EvaluateAsync(Input(CallerA, body)))));
+
+        var admitted = results.Count(r => r.Decision == AdmissionController.DecisionAllow);
+        Assert.AreEqual((int)(limit / perRequest), admitted);
+        Assert.IsTrue(results.Where(r => r.Refused).All(r => r.Reason == "token_limit_exceeded" && r.StatusCode == 429));
+        Assert.IsTrue(Usage(ledger, CallerA, "gpt-4o").Tokens <= limit);
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "Callers never share a budget", "A wildcard caller grant is a per-caller template: concurrent traffic from two verified callers is accounted and limited separately.")]
+    public async Task WildcardCaller_ConcurrentCallers_AreIsolated()
+    {
+        var body = Body("gpt-4o", 60);
+        var perRequest = Estimate(body, 60);
+        var (controller, ledger, _) = Create("enforce", Policy(Scope("*", "*", limits: $"\"hourlyTokens\": {perRequest * 3}")));
+
+        var results = await Task.WhenAll(
+            Enumerable.Range(0, 40).Select(i => Task.Run(async () =>
+                (Caller: i % 2 == 0 ? CallerA : CallerB, Result: await controller.EvaluateAsync(Input(i % 2 == 0 ? CallerA : CallerB, body))))));
+
+        Assert.AreEqual(3, results.Count(r => r.Caller == CallerA && !r.Result.Refused));
+        Assert.AreEqual(3, results.Count(r => r.Caller == CallerB && !r.Result.Refused));
+        Assert.AreEqual(perRequest * 3, Usage(ledger, CallerA, "*").Tokens);
+        Assert.AreEqual(perRequest * 3, Usage(ledger, CallerB, "*").Tokens);
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "User attribute is caller-namespaced", "User limits apply only inside the caller's grant; the same user value under two callers maps to different pseudonymous keys and the raw value is never stored.")]
+    public async Task UserLimits_AreNamespacedByCallerAndRequireAttribute()
+    {
+        var body = Body("gpt-4o", 60);
+        var perRequest = Estimate(body, 60);
+        var policy = Policy(
+            Scope("*", "*", limits: null, userLimits: $"\"hourlyTokens\": {perRequest}"),
+            userAttribute: "\"userAttribute\": { \"header\": \"X-App-User\" },");
+        var (controller, _, _) = Create("enforce", policy);
+
+        Assert.IsFalse((await controller.EvaluateAsync(Input(CallerA, body, user: "user-1"))).Refused);
+        Assert.IsFalse((await controller.EvaluateAsync(Input(CallerB, body, user: "user-1"))).Refused);
+        var second = await controller.EvaluateAsync(Input(CallerA, body, user: "user-1"));
+        var otherUser = await controller.EvaluateAsync(Input(CallerA, body, user: "user-2"));
+        var missing = await controller.EvaluateAsync(Input(CallerA, body, user: null));
+
+        Assert.AreEqual("token_limit_exceeded", second.Reason);
+        Assert.IsFalse(otherUser.Refused);
+        Assert.AreEqual(400, missing.StatusCode);
+        Assert.AreEqual("user_attribute_required", missing.Reason);
+        Assert.IsTrue(otherUser.Ticket!.Keys.All(k => !k.Key.Contains("user-2", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "Only a validated bearer identifies the caller", "Without a validated caller application ID the request is refused, even when client identity headers claim a valid caller.")]
+    public async Task UnverifiedCaller_IsRefusedRegardlessOfClientHeaders()
+    {
+        var (controller, _, _) = Create("enforce", Policy(Scope("*", "*", limits: "\"hourlyTokens\": 100000")));
+        using var rd = Request(caller: null, Body("gpt-4o", 10));
+        rd.Headers["X-MS-CLIENT-PRINCIPAL-ID"] = CallerA;
+        rd.Headers["S7PPriorityKey"] = "high";
+
+        var refused = await Assert.ThrowsExceptionAsync<ProxyErrorException>(() => controller.AdmitAsync(rd, verifiedCallerAppId: null));
+        var emptyGuid = await controller.EvaluateAsync(Input(Guid.Empty.ToString(), Body("gpt-4o", 10)));
+        var notGuid = await controller.EvaluateAsync(Input("caller-a", Body("gpt-4o", 10)));
+        var noGrant = await Create("enforce", Policy(Scope(CallerB, "*", limits: null))).Controller.EvaluateAsync(Input(CallerA, Body("gpt-4o", 10)));
+
+        Assert.AreEqual(HttpStatusCode.Forbidden, refused.StatusCode);
+        Assert.AreEqual("Admission denied: caller_unverified", refused.Message);
+        Assert.AreEqual("caller_unverified", emptyGuid.Reason);
+        Assert.AreEqual("caller_unverified", notGuid.Reason);
+        Assert.AreEqual("no_grant", noGrant.Reason);
+        Assert.AreEqual(403, noGrant.StatusCode);
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "Dollar budget refuses priced reservations", "A priced reservation that would exceed an hourly USD budget is refused with 429 budget_exceeded.")]
+    public async Task Enforce_DollarBudget_RefusesPricedReservationOverBudget()
+    {
+        var body = Body("gpt-4o", 60);
+        var policy = Policy(
+            Scope(CallerA, "gpt-4o", limits: "\"hourlyUsd\": 0.01"),
+            prices: "\"priceUnit\": \"usdPerMillionTokens\", \"prices\": { \"gpt-4o\": { \"input\": 10, \"output\": 100 } },");
+        var (controller, ledger, _) = Create("enforce", policy);
+
+        var first = await controller.EvaluateAsync(Input(CallerA, body));
+        var second = await controller.EvaluateAsync(Input(CallerA, body));
+
+        var expectedUsd = (Body("gpt-4o", 60).Length * 10m / 1_000_000m) + (60 * 100m / 1_000_000m);
+        Assert.AreEqual(expectedUsd, first.Estimate!.Value.Usd);
+        Assert.IsFalse(first.Refused);
+        Assert.AreEqual("budget_exceeded", second.Reason);
+        Assert.AreEqual(429, second.StatusCode);
+        Assert.AreEqual(AdmissionWindow.Hour, second.Limit!.Window);
+        Assert.AreEqual(expectedUsd, Usage(ledger, CallerA, "gpt-4o").Usd);
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "Unknown prices never count as $0", "Enforce mode refuses a dollar-limited request whose model has no price; observe mode admits it but records the tokens as unpriced.")]
+    public async Task UnknownPrice_EnforceRefuses_ObserveRecordsUnpricedTokens()
+    {
+        var body = Body("mystery-model", 50);
+        var policy = Policy(
+            Scope(CallerA, "*", limits: "\"hourlyUsd\": 1"),
+            prices: "\"priceUnit\": \"usdPerToken\", \"prices\": { \"gpt-4o\": { \"input\": 0.00001, \"output\": 0.0001 } },");
+
+        var enforce = await Create("enforce", policy).Controller.EvaluateAsync(Input(CallerA, body));
+        var (observer, ledger, _) = Create("observe", policy);
+        var observed = await observer.EvaluateAsync(Input(CallerA, body));
+
+        Assert.AreEqual("price_unknown", enforce.Reason);
+        Assert.AreEqual(403, enforce.StatusCode);
+        Assert.IsTrue(enforce.Refused);
+        Assert.AreEqual(AdmissionController.DecisionWouldDeny, observed.Decision);
+        Assert.AreEqual("price_unknown", observed.Reason);
+        Assert.IsFalse(observed.Estimate!.Value.Priced);
+        var usage = Usage(ledger, CallerA, "*");
+        Assert.AreEqual(0m, usage.Usd);
+        Assert.AreEqual(Estimate(body, 50), usage.UnpricedTokens);
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "Ledger failures fail closed", "An unavailable or throwing ledger refuses with 503 ledger_unavailable, and a non-durable ledger refuses with ledger_not_durable unless explicitly allowed.")]
+    public async Task LedgerUnavailableOrEphemeral_FailsClosed()
+    {
+        var policy = Policy(Scope(CallerA, "*", limits: "\"hourlyTokens\": 100000"));
+        var body = Body("gpt-4o", 10);
+
+        var unavailable = await Create("enforce", policy, new UnavailableAdmissionLedger("down")).Controller.EvaluateAsync(Input(CallerA, body));
+        var throwing = await Create("enforce", policy, new ThrowingLedger()).Controller.EvaluateAsync(Input(CallerA, body));
+        var ephemeral = await Create("enforce", policy, new InMemoryAdmissionLedger(), allowEphemeral: false).Controller.EvaluateAsync(Input(CallerA, body));
+        var observed = await Create("observe", policy, new InMemoryAdmissionLedger(), allowEphemeral: false).Controller.EvaluateAsync(Input(CallerA, body));
+
+        Assert.AreEqual("ledger_unavailable", unavailable.Reason);
+        Assert.AreEqual(503, unavailable.StatusCode);
+        Assert.AreEqual("ledger_unavailable", throwing.Reason);
+        Assert.AreEqual("ledger_not_durable", ephemeral.Reason);
+        Assert.AreEqual(503, ephemeral.StatusCode);
+        Assert.IsFalse(observed.Refused);
+        Assert.AreEqual("ledger_not_durable", observed.Reason);
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "Missing policy or invalid mode fails closed", "Enforce mode without an active policy refuses with policy_unavailable; an unrecognized mode refuses every request with admission_mode_invalid.")]
+    public async Task MissingPolicyOrInvalidMode_FailsClosed()
+    {
+        var body = Body("gpt-4o", 10);
+
+        var noPolicy = await Create("enforce", policy: null).Controller.EvaluateAsync(Input(CallerA, body));
+        var (typo, _, _) = Create("enforced", Policy(Scope(CallerA, "*", limits: null)));
+        var invalidMode = await typo.EvaluateAsync(Input(CallerA, body));
+        var observeNoPolicy = await Create("observe", policy: null).Controller.EvaluateAsync(Input(CallerA, body));
+
+        Assert.AreEqual("policy_unavailable", noPolicy.Reason);
+        Assert.AreEqual(503, noPolicy.StatusCode);
+        Assert.IsTrue(typo.Enabled);
+        Assert.AreEqual("admission_mode_invalid", invalidMode.Reason);
+        Assert.IsTrue(invalidMode.Refused);
+        Assert.IsFalse(observeNoPolicy.Refused);
+        Assert.AreEqual("policy_unavailable", observeNoPolicy.Reason);
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "Admission settings load from environment variables", "Every admission setting is mapped from its environment variable so a deployment can enable admission without App Configuration.")]
+    public void EnvironmentVariables_ConfigureAdmission()
+    {
+        var env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["AdmissionPolicy"] = Policy(Scope(CallerA, "*", limits: null)),
+            ["AdmissionMode"] = "enforce",
+            ["AdmissionLedger"] = "custom",
+            ["AdmissionAllowEphemeralLedger"] = "true",
+            ["AdmissionMaxBodyBytes"] = "1024",
+            ["AdmissionBodyReadTimeoutMs"] = "250"
+        };
+
+        var defaults = ConfigParser.ApplyEnv(new Dictionary<string, string>(), new ProxyConfig());
+        var configured = ConfigParser.ApplyEnv(env, new ProxyConfig());
+
+        Assert.AreEqual("off", defaults.AdmissionMode);
+        Assert.AreEqual("", defaults.AdmissionPolicy);
+        Assert.AreEqual(env["AdmissionPolicy"], configured.AdmissionPolicy);
+        Assert.AreEqual("enforce", configured.AdmissionMode);
+        Assert.AreEqual("custom", configured.AdmissionLedger);
+        Assert.IsTrue(configured.AdmissionAllowEphemeralLedger);
+        Assert.AreEqual(1024, configured.AdmissionMaxBodyBytes);
+        Assert.AreEqual(250, configured.AdmissionBodyReadTimeoutMs);
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "Only complete validated policy versions activate", "Invalid documents never activate, the last valid version stays active, and a version cannot be republished with different content.")]
+    public async Task PolicyActivation_RetainsLastGoodVersion()
+    {
+        var (controller, _, events) = Create("enforce", Policy(Scope(CallerA, "*", limits: "\"hourlyTokens\": 1000"), version: "v1"));
+
+        Assert.IsFalse(controller.TryActivatePolicy(Policy(Scope(CallerA, "*", limits: "\"hourlyTokens\": -1"), version: "v2"), out var negative));
+        Assert.IsFalse(controller.TryActivatePolicy(Policy(Scope(CallerA, "*", limits: "\"hourlyTokens\": 5"), version: "v1"), out var republished));
+        Assert.AreEqual("v1", controller.ActivePolicy!.Version);
+        StringAssert.Contains(negative, "must not be negative");
+        StringAssert.Contains(republished, "republished");
+
+        Assert.IsTrue(controller.TryActivatePolicy(Policy(Scope(CallerA, "*", limits: "\"hourlyTokens\": 5"), version: "v2"), out _));
+        using var rd = Request(CallerA, Body("gpt-4o", 10));
+        var refused = await Assert.ThrowsExceptionAsync<ProxyErrorException>(() => controller.AdmitAsync(rd, CallerA));
+
+        Assert.AreEqual("Admission denied: token_limit_exceeded", refused.Message);
+        Assert.AreEqual("v2", rd.EventData["S7P-Admission-Policy-Version"]);
+        Assert.AreEqual("v2", events.Single()["PolicyVersion"]);
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "Policy validation rejects ambiguous grants", "Unknown properties, unpriced dollar limits, user limits without a user attribute, duplicate scopes and non-GUID callers are rejected.")]
+    public void PolicyValidation_RejectsInvalidDocuments()
+    {
+        string[] invalid =
+        [
+            Policy(Scope(CallerA, "*", limits: null)).Replace("\"schema\": 1", "\"schema\": 1, \"extra\": true"),
+            Policy(Scope(CallerA, "gpt-4o", limits: "\"dailyUsd\": 5")),
+            Policy(Scope(CallerA, "*", limits: null, userLimits: "\"dailyTokens\": 5")),
+            Policy(Scope(CallerA, "*", limits: null) + "," + Scope(CallerA, "*", limits: null)),
+            Policy(Scope("caller-a", "*", limits: null)),
+            Policy(Scope(CallerA, "*", limits: null, operation: "NotAnApi")),
+            Policy(string.Empty),
+            "{ \"schema\": 1, \"version\": \"bad version\", \"scopes\": [" + Scope(CallerA, "*", limits: null) + "] }"
+        ];
+
+        foreach (var document in invalid)
+        {
+            Assert.IsFalse(AdmissionPolicy.TryParse(document, out var policy, out var error), document);
+            Assert.IsNull(policy);
+            Assert.IsFalse(string.IsNullOrEmpty(error));
+        }
+
+        Assert.IsTrue(AdmissionPolicy.TryParse(Policy(Scope(CallerA, "*", limits: null, operation: Chat)), out _, out var ok), ok);
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "Reported usage replaces the reservation exactly once", "A successful response with usage settles the slot to actual tokens; repeated completion or settlement never changes recorded usage.")]
+    public async Task Settlement_ReportedUsage_ReplacesReservationOnce()
+    {
+        var (controller, ledger, events) = Create("enforce", Policy(Scope(CallerA, "gpt-4o", limits: "\"hourlyTokens\": 100000")));
+        var result = await controller.EvaluateAsync(Input(CallerA, Body("gpt-4o", 500)));
+        var ticket = result.Ticket!;
+
+        Assert.AreEqual(AdmissionDispatchDecision.Allowed, await controller.PrepareDispatchAsync(ticket, "gpt-4o", false));
+        AdmissionController.EndAttempt(ticket, 200, succeeded: true);
+        await controller.SettleFromUsageAsync(ticket, Usage(input: 12, output: 30), 200);
+        await controller.CompleteAsync(ticket);
+        await controller.CompleteAsync(ticket);
+
+        Assert.AreEqual(42, Usage(ledger, CallerA, "gpt-4o").Tokens);
+        Assert.IsFalse(await ledger.SettleAsync(ticket.ReservationId, 0, AdmissionSettlementKind.Released));
+        Assert.AreEqual(42, Usage(ledger, CallerA, "gpt-4o").Tokens);
+        Assert.AreEqual(1, events.Count(e => e["Event"] == "S7P-AdmissionSettlement"));
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "Undispatched reservations are released", "A request that is admitted but never dispatched, such as an enqueue failure or a cancellation before send, returns its reservation.")]
+    public async Task Complete_WithoutDispatch_ReleasesReservation()
+    {
+        var (controller, ledger, _) = Create("enforce", Policy(Scope(CallerA, "*", limits: "\"hourlyTokens\": 100000")));
+        using var rd = Request(CallerA, Body("gpt-4o", 100));
+
+        await controller.AdmitAsync(rd, CallerA);
+        Assert.IsTrue(Usage(ledger, CallerA, "*").Tokens > 0);
+        await controller.CompleteAsync(rd);
+
+        Assert.AreEqual(0, Usage(ledger, CallerA, "*").Tokens);
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "Cancellation after dispatch keeps the charge", "A timeout, transport failure or missing usage after dispatch keeps the full reservation; missing usage is never treated as zero.")]
+    public async Task CancellationOrMissingUsageAfterDispatch_RetainsReservation()
+    {
+        var body = Body("gpt-4o", 100);
+        var perRequest = Estimate(body, 100);
+        var (controller, ledger, _) = Create("enforce", Policy(Scope(CallerA, "*", limits: "\"hourlyTokens\": 100000")));
+
+        var timedOut = (await controller.EvaluateAsync(Input(CallerA, body))).Ticket!;
+        await controller.PrepareDispatchAsync(timedOut, "gpt-4o", false);
+        AdmissionController.EndAttempt(timedOut, statusCode: null, succeeded: false);
+        await controller.CompleteAsync(timedOut);
+
+        var noUsage = (await controller.EvaluateAsync(Input(CallerA, body))).Ticket!;
+        await controller.PrepareDispatchAsync(noUsage, "gpt-4o", false);
+        AdmissionController.EndAttempt(noUsage, 200, succeeded: true);
+        await controller.SettleFromUsageAsync(noUsage, new LLMStats(), 200);
+        await controller.CompleteAsync(noUsage);
+
+        Assert.AreEqual(perRequest * 2, Usage(ledger, CallerA, "*").Tokens);
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "Declined attempts reuse their slot", "A backend that declines the work (for example 429) frees the slot for the next attempt without a second reservation.")]
+    public async Task DeclinedAttempt_ReusesSlotWithoutNewReservation()
+    {
+        var (controller, ledger, _) = Create("enforce", Policy(Scope(CallerA, "*", limits: "\"hourlyTokens\": 100000")));
+        var ticket = (await controller.EvaluateAsync(Input(CallerA, Body("gpt-4o", 100)))).Ticket!;
+
+        await controller.PrepareDispatchAsync(ticket, "gpt-4o", false);
+        AdmissionController.EndAttempt(ticket, 429, succeeded: false);
+        var retry = await controller.PrepareDispatchAsync(ticket, "gpt-4o", false);
+
+        Assert.IsNull(retry.Reason);
+        Assert.AreEqual(1, ticket.SlotCount);
+        Assert.AreEqual(1, ledger.ReservationCount);
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "Paid attempts are bounded and each is reserved", "Each attempt after an uncertain failure reserves a new slot up to maxPaidAttempts; further attempts are refused and retained slots stay charged.")]
+    public async Task PaidAttempts_AreReservedAndCapped()
+    {
+        var body = Body("gpt-4o", 100);
+        var perRequest = Estimate(body, 100);
+        var policy = Policy(Scope(CallerA, "*", limits: "\"hourlyTokens\": 100000"), estimation: "\"estimation\": { \"maxPaidAttempts\": 2 },");
+        var (controller, ledger, _) = Create("enforce", policy);
+        var ticket = (await controller.EvaluateAsync(Input(CallerA, body))).Ticket!;
+
+        await controller.PrepareDispatchAsync(ticket, "gpt-4o", false);
+        AdmissionController.EndAttempt(ticket, 500, succeeded: false);
+        var second = await controller.PrepareDispatchAsync(ticket, "gpt-4o", false);
+        AdmissionController.EndAttempt(ticket, null, succeeded: false);
+        var third = await controller.PrepareDispatchAsync(ticket, "gpt-4o", false);
+        await controller.CompleteAsync(ticket);
+
+        Assert.IsNull(second.Reason);
+        Assert.AreEqual("paid_attempts_exhausted", third.Reason);
+        Assert.IsTrue(third.Refuse);
+        Assert.AreEqual(2, ledger.ReservationCount);
+        Assert.AreEqual(perRequest * 2, Usage(ledger, CallerA, "*").Tokens);
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "Downstream fan-out is reserved at worst case", "Each dispatch reserves downstreamAttemptsPerDispatch attempts; reported usage covers one attempt and the unreported attempts stay charged.")]
+    public async Task DownstreamFanout_ReservesWorstCaseAndRetainsUnreportedAttempts()
+    {
+        var body = Body("gpt-4o", 100);
+        var perAttempt = Estimate(body, 100);
+        var policy = Policy(Scope(CallerA, "*", limits: "\"hourlyTokens\": 100000"), estimation: "\"estimation\": { \"downstreamAttemptsPerDispatch\": 2 },");
+        var (controller, ledger, _) = Create("enforce", policy);
+        var ticket = (await controller.EvaluateAsync(Input(CallerA, body))).Ticket!;
+
+        Assert.AreEqual(perAttempt * 2, Usage(ledger, CallerA, "*").Tokens);
+        await controller.PrepareDispatchAsync(ticket, "gpt-4o", false);
+        AdmissionController.EndAttempt(ticket, 200, succeeded: true);
+        await controller.SettleFromUsageAsync(ticket, Usage(input: 10, output: 20), 200);
+        await controller.CompleteAsync(ticket);
+
+        Assert.AreEqual(30 + perAttempt, Usage(ledger, CallerA, "*").Tokens);
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "Worker dispatch re-checks admission state", "A dispatch without admission state (for example after async rehydration) or after the grant is revoked is refused; internal background polls are allowed.")]
+    public async Task Dispatch_MissingStateOrRevokedGrant_IsRefused()
+    {
+        var (controller, _, _) = Create("enforce", Policy(Scope(CallerA, "*", limits: null), version: "v1"));
+        var ticket = (await controller.EvaluateAsync(Input(CallerA, Body("gpt-4o", 10)))).Ticket!;
+
+        var missing = await controller.PrepareDispatchAsync(null, "gpt-4o", isBackgroundCheck: false);
+        var poll = await controller.PrepareDispatchAsync(null, "gpt-4o", isBackgroundCheck: true);
+        Assert.IsTrue(controller.TryActivatePolicy(Policy(Scope(CallerB, "*", limits: null), version: "v2"), out _));
+        var revoked = await controller.PrepareDispatchAsync(ticket, "gpt-4o", false);
+
+        Assert.AreEqual("admission_state_missing", missing.Reason);
+        Assert.IsTrue(missing.Refuse);
+        Assert.IsNull(poll.Reason);
+        Assert.AreEqual("grant_revoked", revoked.Reason);
+        Assert.IsTrue(revoked.Refuse);
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "Model substitution stays inside the reservation", "A worker-side model swap is allowed only when it maps to the same ledger keys and does not cost more than the reserved attempt.")]
+    public async Task ModelSubstitution_OnlyWithinReservation()
+    {
+        var policy = Policy(
+            Scope(CallerA, "*", limits: "\"hourlyUsd\": 100"),
+            prices: "\"priceUnit\": \"usdPerMillionTokens\", \"prices\": { \"gpt-4o\": { \"input\": 5, \"output\": 15 }, \"gpt-4o-mini\": { \"input\": 1, \"output\": 2 }, \"o1\": { \"input\": 50, \"output\": 200 } },");
+        var (controller, _, _) = Create("enforce", policy);
+
+        var cheaper = (await controller.EvaluateAsync(Input(CallerA, Body("gpt-4o", 100)))).Ticket!;
+        var pricier = (await controller.EvaluateAsync(Input(CallerA, Body("gpt-4o", 100)))).Ticket!;
+        var unpriced = (await controller.EvaluateAsync(Input(CallerA, Body("gpt-4o", 100)))).Ticket!;
+
+        Assert.IsNull((await controller.PrepareDispatchAsync(cheaper, "gpt-4o-mini", false)).Reason);
+        Assert.AreEqual("gpt-4o-mini", cheaper.DispatchModel);
+        Assert.AreEqual("model_substitution_exceeds_reservation", (await controller.PrepareDispatchAsync(pricier, "o1", false)).Reason);
+        Assert.AreEqual("price_unknown", (await controller.PrepareDispatchAsync(unpriced, "unlisted-model", false)).Reason);
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "Output bounds are required and capped", "Requests must carry an output bound within the grant; choice counts multiply the bound and invalid bounds are refused.")]
+    public async Task OutputBounds_AreRequiredAndCapped()
+    {
+        var capped = Policy(Scope(CallerA, "*", limits: "\"hourlyTokens\": 100000", maxOutputTokens: 200));
+        var (controller, _, _) = Create("enforce", capped);
+
+        var missing = await controller.EvaluateAsync(Input(CallerA, "{\"model\":\"gpt-4o\"}"));
+        var tooLarge = await controller.EvaluateAsync(Input(CallerA, Body("gpt-4o", 201)));
+        var choices = await controller.EvaluateAsync(Input(CallerA, "{\"model\":\"gpt-4o\",\"max_tokens\":80,\"n\":3}"));
+        var invalid = await controller.EvaluateAsync(Input(CallerA, "{\"model\":\"gpt-4o\",\"max_tokens\":-5}"));
+        var gemini = AdmissionController.ParseBody(Encoding.UTF8.GetBytes("{\"contents\":[],\"generationConfig\":{\"maxOutputTokens\":64,\"candidateCount\":2}}"));
+        var defaulted = await Create("enforce", Policy(Scope(CallerA, "*", limits: null), estimation: "\"estimation\": { \"defaultMaxOutputTokens\": 256 },"))
+            .Controller.EvaluateAsync(Input(CallerA, "{\"model\":\"gpt-4o\"}"));
+
+        Assert.AreEqual("output_bound_required", missing.Reason);
+        Assert.AreEqual("output_bound_exceeds_grant", tooLarge.Reason);
+        Assert.AreEqual("output_bound_exceeds_grant", choices.Reason);
+        Assert.AreEqual("output_bound_invalid", invalid.Reason);
+        Assert.AreEqual(128L, gemini.OutputBound);
+        Assert.IsFalse(defaulted.Refused);
+        Assert.AreEqual(256L, defaulted.Ticket!.EstimatedOutputTokens);
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "Admission events are metadata only", "Admission and settlement events carry decision metadata and never the prompt, the user attribute or credentials.")]
+    public async Task Events_ContainMetadataOnly()
+    {
+        var policy = Policy(
+            Scope(CallerA, "*", limits: "\"hourlyTokens\": 100000", userLimits: "\"hourlyTokens\": 100000"),
+            userAttribute: "\"userAttribute\": { \"header\": \"X-App-User\" },");
+        var (controller, _, events) = Create("enforce", policy);
+        using var rd = Request(CallerA, "{\"model\":\"gpt-4o\",\"max_tokens\":10,\"messages\":[{\"role\":\"user\",\"content\":\"secret prompt text\"}]}");
+        rd.Headers["X-App-User"] = "alice@example.test";
+        rd.Headers["Authorization"] = "Bearer token-value";
+
+        await controller.AdmitAsync(rd, CallerA);
+        await controller.CompleteAsync(rd);
+
+        var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Event", "Mode", "Ledger", "LedgerDurable", "Route", "Decision", "Reason", "PolicyVersion", "CallerAppId",
+            "Model", "DispatchModel", "Operation", "EstimatedTokens", "EstimatedUsd", "Window", "ResetAt", "Slots",
+            "SlotsReleased", "SlotsRetained", "SlotsDeclined", "SlotsSettled", "SettlementErrors"
+        };
+        Assert.AreEqual(2, events.Count);
+        foreach (var ev in events)
+        {
+            CollectionAssert.IsSubsetOf(ev.Keys.ToList(), allowed.ToList());
+            Assert.IsFalse(ev.Values.Any(v => v.Contains("secret", StringComparison.Ordinal) ||
+                v.Contains("alice", StringComparison.Ordinal) ||
+                v.Contains("token-value", StringComparison.Ordinal)));
+        }
+
+        Assert.AreEqual("allow", events[0]["Decision"]);
+        Assert.AreEqual(CallerA, events[0]["CallerAppId"]);
+        Assert.AreEqual(Chat, events[0]["Operation"]);
+        Assert.AreEqual(ChatPath, events[0]["Route"]);
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "In-memory ledger does not survive restart", "The in-memory ledger is not durable: a new process starts with empty usage, which is why enforce mode requires AllowEphemeralLedger to use it.")]
+    public async Task InMemoryLedger_RestartStartsEmpty()
+    {
+        var body = Body("gpt-4o", 60);
+        var policy = Policy(Scope(CallerA, "*", limits: $"\"hourlyTokens\": {Estimate(body, 60)}"));
+        var (beforeRestart, ledger, _) = Create("enforce", policy);
+
+        Assert.IsFalse(ledger.IsDurable);
+        Assert.IsFalse((await beforeRestart.EvaluateAsync(Input(CallerA, body))).Refused);
+        Assert.IsTrue((await beforeRestart.EvaluateAsync(Input(CallerA, body))).Refused);
+
+        var afterRestart = Create("enforce", policy).Controller;
+        Assert.IsFalse((await afterRestart.EvaluateAsync(Input(CallerA, body))).Refused);
+    }
+
+    private static (AdmissionController Controller, InMemoryAdmissionLedger Ledger, List<ProxyEvent> Events) Create(
+        string mode,
+        string? policy,
+        IAdmissionLedger? ledger = null,
+        bool allowEphemeral = true)
+    {
+        var memory = ledger as InMemoryAdmissionLedger ?? new InMemoryAdmissionLedger();
+        var options = new ProxyConfig
+        {
+            AdmissionMode = mode,
+            AdmissionPolicy = policy ?? string.Empty,
+            AdmissionAllowEphemeralLedger = allowEphemeral
+        };
+        var events = new List<ProxyEvent>();
+        var controller = new AdmissionController(options, ledger ?? memory, NullLogger.Instance, TimeProvider.System)
+        {
+            EventSink = ev =>
+            {
+                lock (events)
+                {
+                    events.Add(ev);
+                }
+            }
+        };
+        return (controller, memory, events);
+    }
+
+    private static RequestData Request(string? caller, string body)
+    {
+        var rd = new RequestData
+        {
+            Path = ChatPath,
+            Method = "POST",
+            Guid = Guid.NewGuid(),
+            BodyBytes = Encoding.UTF8.GetBytes(body)
+        };
+        rd.MID = rd.Guid.ToString("N");
+        if (caller is not null)
+        {
+            rd.Headers["X-Test-Caller"] = caller;
+        }
+
+        return rd;
+    }
+
+    private static AdmissionInput Input(string? caller, string body, string? user = null)
+    {
+        var info = AdmissionController.ParseBody(Encoding.UTF8.GetBytes(body));
+        return new AdmissionInput(
+            Guid.NewGuid().ToString("D"),
+            caller,
+            info.Model ?? string.Empty,
+            Chat,
+            Encoding.UTF8.GetByteCount(body),
+            info.OutputBound,
+            info.OutputBoundInvalid,
+            user);
+    }
+
+    private static string Body(string model, int maxTokens) =>
+        $"{{\"model\":\"{model}\",\"max_tokens\":{maxTokens}}}";
+
+    private static long Estimate(string body, long outputTokens) =>
+        Encoding.UTF8.GetByteCount(body) + outputTokens;
+
+    private static LLMStats Usage(int input, int output) =>
+        new() { UsageAvailable = true, InputTokens = input, OutputTokens = output, TotalTokens = input + output };
+
+    private static (long Tokens, decimal Usd, long UnpricedTokens) Usage(InMemoryAdmissionLedger ledger, string caller, string model) =>
+        ledger.GetUsage($"app:{caller}|model:{model}|op:*", AdmissionWindow.Hour, DateTime.UtcNow);
+
+    private static string Scope(
+        string caller,
+        string model,
+        string? limits,
+        string? userLimits = null,
+        string operation = "*",
+        long? maxOutputTokens = null)
+    {
+        var parts = new List<string>
+        {
+            $"\"caller\": \"{caller}\"",
+            $"\"model\": \"{model}\"",
+            $"\"operation\": \"{operation}\""
+        };
+        if (limits is not null)
+        {
+            parts.Add($"\"limits\": {{ {limits} }}");
+        }
+
+        if (userLimits is not null)
+        {
+            parts.Add($"\"userLimits\": {{ {userLimits} }}");
+        }
+
+        if (maxOutputTokens is not null)
+        {
+            parts.Add($"\"maxOutputTokens\": {maxOutputTokens}");
+        }
+
+        return "{ " + string.Join(", ", parts) + " }";
+    }
+
+    private static string Policy(
+        string scopes,
+        string version = "v1",
+        string prices = "",
+        string estimation = "",
+        string userAttribute = "") =>
+        $"{{ \"schema\": 1, \"version\": \"{version}\", {prices} {estimation} {userAttribute} \"scopes\": [ {scopes} ] }}";
+
+    private sealed class ThrowingLedger : IAdmissionLedger
+    {
+        public string Name => "throwing";
+
+        public bool IsDurable => true;
+
+        public Task<AdmissionReserveResult> TryReserveAsync(AdmissionReservationRequest request, CancellationToken cancellationToken = default) =>
+            throw new TimeoutException("ledger timeout");
+
+        public Task<bool> SettleAsync(string reservationId, int slot, AdmissionSettlementKind kind, AdmissionAmount? actual = null, CancellationToken cancellationToken = default) =>
+            throw new TimeoutException("ledger timeout");
+    }
+}

@@ -1,5 +1,6 @@
 namespace SimpleL7Proxy.Proxy;
 
+using SimpleL7Proxy.Admission;
 using SimpleL7Proxy.Async;
 using SimpleL7Proxy.User;
 using SimpleL7Proxy.Events;
@@ -32,6 +33,7 @@ public class WorkerContext
     public StreamProcessorFactory StreamProcessorFactory { get; }
     public StreamFlusher StreamFlusher { get; }
     public TokenomicsHandler TokenomicsHandler { get; }
+    public AdmissionController? Admission { get; }
 
     public WorkerContext(
         ProxyConfig backendOptions,
@@ -50,7 +52,8 @@ public class WorkerContext
         StreamFlusher streamFlusher,
         AsyncWorkerContext? asyncWorkerContext = null,
         ISharedIteratorRegistry? sharedIteratorRegistry = null,
-        TokenomicsHandler tokenomicsHandler = null!)
+        TokenomicsHandler tokenomicsHandler = null!,
+        AdmissionController? admission = null)
     {
 
         ArgumentNullException.ThrowIfNull(backendOptions);
@@ -87,5 +90,6 @@ public class WorkerContext
         SharedIteratorRegistry = sharedIteratorRegistry;
         StreamFlusher = streamFlusher;
         TokenomicsHandler = tokenomicsHandler;
+        Admission = admission;
     }
 }
