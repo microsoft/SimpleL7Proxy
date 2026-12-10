@@ -279,6 +279,9 @@ public class RequestData : IDisposable, IAsyncDisposable
     public bool IsOverride { get; set; } = false;
     public string Workload { get; set; } = "";
 
+    // Admission reservation state; null when admission is off or the request was rehydrated.
+    internal SimpleL7Proxy.Admission.AdmissionTicket? Admission { get; set; }
+
     // Method to initialize the static variable from DI
     public static void InitializeServiceBusRequestService(ISBTopicService sbTopicService,
                                                           ISBQueueService sbQueueService,

@@ -176,6 +176,10 @@ public class ProxyConfig
     [ConfigOption("Tokenomics:MetricsServer")]
     public string TokenomicsMetricsServer { get; set; } = "";
 
+    // ── Admission ──
+    [ConfigOption("Admission:Policy")]
+    public string AdmissionPolicy { get; set; } = "";
+
     // ── Sentinel ──
     [ConfigOption("Sentinel")]
     public string Sentinel { get; set; } = ""; // used for app configrefresh
@@ -183,6 +187,18 @@ public class ProxyConfig
     // ════════════════════════════════════════════════════════════════════
     // Cold — published to App Configuration, requires restart
     // ════════════════════════════════════════════════════════════════════
+
+    // ── Admission ──
+    [ConfigOption("Admission:Mode", Mode = ConfigMode.Cold)]
+    public string AdmissionMode { get; set; } = "off";
+    [ConfigOption("Admission:Ledger", Mode = ConfigMode.Cold)]
+    public string AdmissionLedger { get; set; } = "memory";
+    [ConfigOption("Admission:AllowEphemeralLedger", Mode = ConfigMode.Cold)]
+    public bool AdmissionAllowEphemeralLedger { get; set; } = false;
+    [ConfigOption("Admission:MaxBodyBytes", Mode = ConfigMode.Cold)]
+    public int AdmissionMaxBodyBytes { get; set; } = 16 * 1024 * 1024;
+    [ConfigOption("Admission:BodyReadTimeoutMs", Mode = ConfigMode.Cold)]
+    public int AdmissionBodyReadTimeoutMs { get; set; } = 5000;
 
     // ── Async ──
     [ConfigOption("Async:Storage:BlobConfig", ConfigName = "AsyncBlobStorageConfig", Mode = ConfigMode.Cold, Sensitive = true)]

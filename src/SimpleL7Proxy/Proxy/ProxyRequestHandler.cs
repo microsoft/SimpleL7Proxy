@@ -666,6 +666,10 @@ public partial class ProxyRequestHandler
                         if ( _options.TokenomicsEnable && incomingRequest.TokenomicsSummary != null)
                             incomingRequest.TokenomicsSummary.Emit();
 
+                        // Close admission slots once the request leaves the worker for good.
+                        if (!incomingRequest.Requeued && !_pw.IsEvictingAsyncRequest && _wrkCntxt.Admission is { Enabled: true } admission)
+                            await admission.CompleteAsync(incomingRequest).ConfigureAwait(false);
+
                         // Dispose ProxyData to release HttpResponseMessage and body byte arrays.
                         // Must be in finally — exception paths were previously leaking this.
                         pr?.Dispose();

@@ -2,8 +2,8 @@
 
 | Attribute | Value |
 |-----------|-------|
-| **Version** | 1.2 |
-| **Last Updated** | 2026-07-29 |
+| **Version** | 1.3 |
+| **Last Updated** | 2026-12-10 |
 | **Owner** | SimpleL7Proxy maintainers |
 | **Review Cycle** | Quarterly |
 
@@ -98,6 +98,12 @@ For production deployments, the following variables MUST also be set:
 | **ValidateAuthConfig**          | string | Inbound auth config. Key mode requires a matching shared key. OAuth2/mixed mode requires `issuer`, `audience`, lifetime validation, and an RS256 signature from the issuer's HTTPS OIDC signing keys; optional `metadataaddress` overrides the derived metadata URL. | enabled=false, mode=none, header=S7P-KEY |
 | **ValidateAuthKey1**            | string | First accepted inbound key value when key mode is enabled.                                                                                            | `""`                                     |
 | **ValidateAuthKey2**            | string | Second accepted inbound key value when key mode is enabled.                                                                                           | `""`                                     |
+| **AdmissionMode**               | string | `off`, `observe` or `enforce`. Enables admission-time grants, token limits and dollar budgets before queue insertion. Requires restart. See [Admission Limits and Budgets](admission-limits-budgets.md). | off                                      |
+| **AdmissionPolicy**             | string | Admission policy JSON (schema 1). Warm; only a complete, validated version activates.                                                                  | `""`                                     |
+| **AdmissionLedger**             | string | `memory` or the type name of an `IAdmissionLedger` in the proxy assembly. Requires restart.                                                            | memory                                   |
+| **AdmissionAllowEphemeralLedger** | bool | Permits enforce mode with a non-durable ledger (per replica, reset on restart). Requires restart.                                                     | false                                    |
+| **AdmissionMaxBodyBytes**       | int | Largest request body read for admission estimation, in bytes. Requires restart.                                                                         | 16777216                                 |
+| **AdmissionBodyReadTimeoutMs**  | int | Time allowed to read the request body at admission, in milliseconds. Requires restart.                                                                  | 5000                                     |
 
 > [!TIP]
 > `ValidateAuthAppID` is designed for scenarios where Entra’s built-in app ID checking is insufficient (the Entra limit is 13 application IDs). When enabled, the proxy performs this check before the request enters the queue, preventing unauthorized apps from consuming queue capacity.
@@ -297,6 +303,7 @@ This is a JSON formatted file that gets read every hour. It can be fetched from 
 
 | Version | Date | Changes | Author |
 |---------|------|---------|--------|
+| 1.3 | 2026-12-10 | Added the `Admission*` settings for admission-time token limits and dollar budgets | SimpleL7Proxy maintainers |
 | 1.2 | 2026-07-29 | Added `AuthProviders`, the Cold startup list for backend token-provider implementations | SimpleL7Proxy maintainers |
 | 1.1 | 2026-05-21 | Removed legacy `Probe_path1` from minimum configuration; added metadata, TL;DR, Minimum Required Configuration section, [!TIP]/[!WARNING] per category, Validation & Compliance, Version History; tightened Additional Configuration Notes language | SimpleL7Proxy maintainers |
 | 1.0 | — | Initial version | SimpleL7Proxy maintainers |
