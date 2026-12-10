@@ -27,7 +27,9 @@ Choose a usage-capable backend processor to observe provider counts; observation
 `UsageAvailable` is true only for complete, valid input/output usage (including measured zero).
 These validity checks also apply with Tokenomics enabled; the observation switch does not disable them.
 Model-based normalization rejects invalid counters recognized by any provider map; a preferred or fallback schema cannot hide them.
-Missing, partial, malformed, or invalid usage is unknown, not zero. Companion labels mixed aggregates partial, leaves unknown chart gaps,
+The `OpenAI` processor forwards only counters present on the wire, so a prompt-only or usage-free response is never reported as measured zero.
+Missing, partial, malformed, or invalid usage is unknown, not zero. Request-outcome summaries carry the request's HTTP method.
+Companion labels mixed aggregates partial, leaves unknown chart gaps,
 uses `MatchedRoute` when raw paths are absent, and groups validated caller applications separately from users.
 
 <table>

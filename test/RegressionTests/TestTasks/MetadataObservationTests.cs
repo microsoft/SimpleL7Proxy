@@ -37,7 +37,7 @@ public sealed class MetadataObservationTests {
         var before = body.ToArray();
         var options = new ProxyConfig { TokenomicsEnable = false, ObserveRequestMetadata = true, EventModelLabels = ["gpt-4o"] };
         var app = Guid.NewGuid();
-        var request = new RequestData { Path = "/chat/completions", OriginalModel = "routing", EffectiveModel = "routing" };
+        var request = new RequestData { Path = "/chat/completions", Method = "POST", OriginalModel = "routing", EffectiveModel = "routing" };
         request.EventData.ExportCaller = app;
         request.EventData.ExportRoute = "Path_catalog";
         request.ObserveMetadata(options, body);
@@ -51,6 +51,7 @@ public sealed class MetadataObservationTests {
         summary.PrepForFinalStats(HttpStatusCode.OK, TimeSpan.FromMilliseconds(10), "", "", 1, 1, new LLMStats());
         var projected = new EventExportPolicy(options).Project(summary);
         Assert.AreEqual("gpt-4o", projected["Model"]);
+        Assert.AreEqual("POST", projected["Method"]);
         Assert.AreEqual(app.ToString("D"), projected["ValidatedCallerAppId"]);
         Assert.AreEqual("Path_catalog", projected["MatchedRoute"]);
         Assert.AreEqual("false", projected["UsageAvailable"]);

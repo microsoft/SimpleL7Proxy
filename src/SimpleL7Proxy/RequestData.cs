@@ -264,7 +264,7 @@ public class RequestData : IDisposable, IAsyncDisposable
     {
         if (options.TokenomicsEnable || !options.ObserveRequestMetadata) return;
         ObservedModel = RequestTransformer.ParseModel(body).SourceModel ?? "";
-        TokenomicsSummary ??= new TokenomicsSummaryEvent { Type = EventType.Tokenomics, MID = MID };
+        TokenomicsSummary ??= new TokenomicsSummaryEvent { Type = EventType.Tokenomics, MID = MID, Method = Method };
         if (ObservedModel.Length > 0) TokenomicsSummary["Model"] = ObservedModel;
         else TokenomicsSummary.TryRemove("Model", out _);
     }
