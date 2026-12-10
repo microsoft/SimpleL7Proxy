@@ -198,8 +198,7 @@ public class ProxyWorker : IConfigChangeSubscriber
         }
         catch (Exception e)
         {
-            _logger.LogError(e, "[WriteResponseAsync:{Guid}] Error streaming response to {FullURL}",
-                request.Guid, request.FullURL);
+            ProxyHelperUtils.LogRequestIssue(_logger, LogLevel.Error, "[WriteResponseAsync] Error streaming response", request, e);
             throw;
         }
 
@@ -330,8 +329,7 @@ public class ProxyWorker : IConfigChangeSubscriber
 
         if (matchingHostCount == 0 && request.Debug)
         {
-            _logger.LogWarning("[ProxyToBackEnd:{Guid}] ⚠ NO BACKEND HOSTS matched path {Path} - Request will fail",
-                request.Guid, modifiedPath);
+            ProxyHelperUtils.LogRequestIssue(_logger, LogLevel.Warning, "[ProxyToBackEnd] ⚠ NO BACKEND HOSTS matched - Request will fail", request);
             
             // Log all available hosts and their paths for debugging
             var activeHosts = _backends.GetActiveHosts();
@@ -362,7 +360,7 @@ public class ProxyWorker : IConfigChangeSubscriber
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogCritical(ex, "[ProxyToBackEnd:{Guid}] Unable to read request body for user {UserID}", request.Guid, request.UserID);
+                    ProxyHelperUtils.LogRequestIssue(_logger, LogLevel.Critical, "[ProxyToBackEnd] Unable to read request body", request, ex);
                     throw new S7PClientReadException("Unable to read request body: " + ex.Message, request, ex);
                 }
 
@@ -911,8 +909,7 @@ public class ProxyWorker : IConfigChangeSubscriber
                 }
                 
                 // 500 Internal Server Error
-                _logger.LogError(e, "Internal server error processing request {Guid} to {FullURL}",
-                    request.Guid, request.FullURL);
+                ProxyHelperUtils.LogRequestIssue(_logger, LogLevel.Error, "Internal server error processing request", request, e);
                 _logger.LogError(e.StackTrace);
 
                 PopulateRequestAttemptError(requestAttempt, HttpStatusCode.InternalServerError,

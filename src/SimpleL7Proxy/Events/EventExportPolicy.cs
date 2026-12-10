@@ -171,10 +171,10 @@ internal sealed class EventExportPolicy {
         }
     }
 
-    private static bool IsLabel(string? value) => value is { Length: > 0 and <= 64 } &&
+    internal static bool IsLabel(string? value) => value is { Length: > 0 and <= 64 } &&
         char.IsAsciiLetterOrDigit(value[0]) && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
 
-    private string? Correlation(string? raw) {
+    internal string? Correlation(string? raw) {
         if (raw is not { Length: > 0 and <= 256 }) return null;
         // Proxy MIDs are <configured prefix><GUID>_<counter>[-<attempt>]; never export the prefix.
         var span = raw.AsSpan();

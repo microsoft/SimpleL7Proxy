@@ -14,6 +14,9 @@ SimpleL7Proxy exports structured operational metadata without forwarding arbitra
 
 Durations are milliseconds; token counts are nonnegative integers. The policy covers `ProxyEvent` producers, not independent SDK auto-collection, application `ILogger` messages, or trace files created by other components.
 
+> [!NOTE]
+> The per-request completion line and request error/warning `ILogger` messages from the proxy worker log only the request GUID, the projected `MID`, the validated route label, an allowlisted model and the exception or proxy-error type. They omit URLs, paths, user IDs and exception text. Other `ILogger` messages are not covered by this projection.
+
 ## Telemetry Channels
 Data is emitted to the following configured sinks:
 1.  **Azure Application Insights**: (Recommended for Production) Set `APPINSIGHTS_CONNECTIONSTRING`. Handles structured telemetry (requests, dependencies, exceptions) directly via `TelemetryClient`.

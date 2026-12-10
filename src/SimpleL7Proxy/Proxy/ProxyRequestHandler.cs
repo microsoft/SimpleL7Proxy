@@ -50,13 +50,12 @@ public partial class ProxyRequestHandler
 
     [LoggerMessage(
         Level = LogLevel.Critical,
-        Message = "[{Guid}] Pri: {Priority}, Stat: {StatusCode}, User: {User}, Type: {RequestType}, Model: {Rodel} Proc: {Processor}, Len: {ContentLength}, Deq: {DequeueTime:T}, Lat: {ProxyTime:F3} ms, Cost: ${Cost:0.0000########################}, {FullURL}")]
+        Message = "[{Guid}] Pri: {Priority}, Stat: {StatusCode}, Type: {RequestType}, Model: {Rodel} Proc: {Processor}, Len: {ContentLength}, Deq: {DequeueTime:T}, Lat: {ProxyTime:F3} ms, Cost: ${Cost:0.0000########################}, MID: {MID}, Route: {MatchedRoute}")]
     private static partial void LogRequestCompleted(
         ILogger logger,
         Guid guid,
         int priority,
         int statusCode,
-        string user,
         RequestType requestType,
         string rodel,
         string processor,
@@ -64,7 +63,33 @@ public partial class ProxyRequestHandler
         DateTime dequeueTime,
         double proxyTime,
         decimal cost,
-        string fullURL);
+        string? mid,
+        string? matchedRoute);
+
+    /// <summary>
+    /// Writes the per-request completion summary without the user ID or URL. The model is shown only when
+    /// it is in <see cref="ProxyConfig.EventModelLabels"/>, matching the exported event projection.
+    /// </summary>
+    internal static void LogRequestCompleted(ILogger logger, ProxyConfig options, RequestData request, ProxyData pr, int statusCode)
+    {
+        var model = !options.TokenomicsEnable ? "-"
+            : options.EventModelLabels.Contains(request.EffectiveModel, StringComparer.Ordinal) ? request.EffectiveModel : "N/A";
+        var (mid, route) = ProxyHelperUtils.LogIdentifiers(request);
+        LogRequestCompleted(
+            logger,
+            request.Guid,
+            request.Priority,
+            statusCode,
+            request.Type,
+            model,
+            pr.StreamingProcessorName,
+            pr.ContentHeaders?["Content-Length"] ?? "N/A",
+            request.DequeueTime.ToLocalTime(),
+            (DateTime.UtcNow - request.DequeueTime).TotalMilliseconds,
+            pr.UsageStats?.Cost ?? 0m,
+            mid,
+            route);
+    }
 
     public ProxyRequestHandler( int id, int priority, WorkerContext context, CancellationToken cancellationToken)
     {
@@ -388,24 +413,8 @@ public partial class ProxyRequestHandler
 
                     workerState = "Finalize";
 
-                    var conlen = pr.ContentHeaders?["Content-Length"] ?? "N/A";
-                    var proxyLatency = (DateTime.UtcNow - incomingRequest.DequeueTime).TotalMilliseconds;
-
                     // output the status for each request to the console
-                    LogRequestCompleted(
-                        _logger,
-                        incomingRequest.Guid,
-                        incomingRequest.Priority,
-                        statusCodeInt,
-                        incomingRequest.UserID ?? "N/A",
-                        incomingRequest.Type,
-                        _options.TokenomicsEnable ? incomingRequest.EffectiveModel ?? "N/A" : "-",
-                        pr.StreamingProcessorName,
-                        conlen,
-                        incomingRequest.DequeueTime.ToLocalTime(),
-                        proxyLatency,
-                        pr.UsageStats?.Cost ?? 0m,
-                        pr.FullURL);
+                    LogRequestCompleted(_logger, _options, incomingRequest, pr, statusCodeInt);
 
                     // Log circuit breaker details when status code is -1
                     if (incomingRequest.Debug && (statusCodeInt == -1 || statusCodeInt == 503))
@@ -575,7 +584,7 @@ public partial class ProxyRequestHandler
 
                     if (await WriteErrorToClientAsync(lcontext, e.StatusCode, e.Message, eventData, incomingRequest?.Guid))
                     {
-                        _logger.LogWarning("Proxy error: {Message}", e.Message);
+                        ProxyHelperUtils.LogRequestIssue(_logger, LogLevel.Warning, "Proxy error", incomingRequest, e);
                     }
                 }
 
@@ -640,7 +649,7 @@ public partial class ProxyRequestHandler
 
                         if (ex.Message.StartsWith("Cannot access a disposed object") || ex.Message.StartsWith("Unable to write data") || ex.Message.Contains("Broken Pipe")) // The client likely closed the connection
                         {
-                            _logger.LogInformation("Client closed connection: {FullURL}", incomingRequest?.FullURL ?? "Unknown");
+                            ProxyHelperUtils.LogRequestIssue(_logger, LogLevel.Information, "Client closed connection", incomingRequest, ex);
                             eventData["InnerErrorDetail"] = "Client Disconnected";
                         }
                         else

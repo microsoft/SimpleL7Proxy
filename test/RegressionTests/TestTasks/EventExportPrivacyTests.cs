@@ -6,6 +6,7 @@ using System.Text.Json;
 using Microsoft.ApplicationInsights;
 using Microsoft.ApplicationInsights.Channel;
 using Microsoft.ApplicationInsights.Extensibility;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.JsonWebTokens;
@@ -13,6 +14,7 @@ using Microsoft.IdentityModel.Tokens;
 using Shared.Auth;
 using SimpleL7Proxy.Config;
 using SimpleL7Proxy.Events;
+using SimpleL7Proxy.Proxy;
 using SimpleL7Proxy.Tokenomics;
 
 namespace SimpleL7Proxy.Test;
@@ -186,6 +188,61 @@ public sealed class EventExportPrivacyTests {
             ExportAdmission = ("S7P-AdmissionSettlement", "name@example.invalid"), ["Slots"] = "11", ["SlotsReleased"] = "1" });
         Assert.IsFalse(settlement.ContainsKey("PolicyVersion") || settlement.ContainsKey("Slots"));
         Assert.AreEqual("1", settlement["SlotsReleased"]);
+    }
+
+    [TestMethod]
+    public void RequestLogsCarryOnlyOpaqueMetadataAndExceptionType() {
+        var options = new ProxyConfig { CompleteIDstr = "fixture-", TokenomicsEnable = true, EventModelLabels = ["approved-model"] };
+        ProxyEvent.Initialize(Options.Create(options), new Recorder());
+        try {
+            var logger = new CapturingLogger();
+            using var request = new RequestData {
+                Guid = Guid.NewGuid(), MID = $"fixture-{Guid.NewGuid():D}_7", UserID = Marker + "@example.invalid",
+                Path = $"/{Marker}?q={Marker}", FullURL = $"https://example.invalid/{Marker}?token={Marker}", EffectiveModel = Marker
+            };
+            request.EventData.ExportRoute = "Path_catalog";
+            var error = new InvalidOperationException(Marker, new IOException(Marker));
+            using var response = new ProxyData { FullURL = request.FullURL, StreamingProcessorName = "DefaultStream" };
+
+            ProxyHelperUtils.LogRequestIssue(logger, LogLevel.Critical, "[ProxyToBackEnd] Unable to read request body", request, error);
+            ProxyRequestHandler.LogRequestCompleted(logger, options, request, response, 200);
+            request.EffectiveModel = "approved-model";
+            ProxyRequestHandler.LogRequestCompleted(logger, options, request, response, 200);
+            request.EventData.ExportRoute = Marker + "@example.invalid";
+            ProxyHelperUtils.LogRequestIssue(logger, LogLevel.Information, "Client closed connection", request, error);
+            using var proxyError = new ProxyErrorException(ProxyErrorException.ErrorType.UnknownProfile, HttpStatusCode.Forbidden,
+                "User profile not found: " + Marker);
+            ProxyHelperUtils.LogRequestIssue(logger, LogLevel.Warning, "Proxy error", request, proxyError);
+
+            CollectionAssert.AreEqual(new[] { LogLevel.Critical, LogLevel.Critical, LogLevel.Critical, LogLevel.Information, LogLevel.Warning },
+                logger.Entries.Select(entry => entry.Level).ToArray());
+            var mid = new EventExportPolicy(options).Project(new ProxyEvent { MID = request.MID })["MID"];
+            foreach (var entry in logger.Entries) {
+                Assert.IsNull(entry.Exception);
+                Assert.IsFalse(entry.Text.Contains(Marker), entry.Text);
+                StringAssert.Contains(entry.Text, request.Guid.ToString());
+                StringAssert.Contains(entry.Text, "MID: " + mid);
+            }
+            StringAssert.Contains(logger.Entries[0].Text, "Route: Path_catalog, ErrorType: InvalidOperationException");
+            StringAssert.Contains(logger.Entries[1].Text, "Stat: 200, Type: Sync, Model: N/A Proc: DefaultStream");
+            StringAssert.Contains(logger.Entries[1].Text, "Route: Path_catalog");
+            StringAssert.Contains(logger.Entries[2].Text, "Model: approved-model");
+            StringAssert.Contains(logger.Entries[3].Text, "Route: (null)");
+            StringAssert.Contains(logger.Entries[4].Text, "ErrorType: ProxyErrorException.UnknownProfile");
+        } finally {
+            ProxyEvent.Initialize(Options.Create(new ProxyConfig()), new Recorder());
+        }
+    }
+
+    // Records the rendered message, every structured value and the Exception argument passed to the logger.
+    private sealed class CapturingLogger : ILogger {
+        internal List<(LogLevel Level, string Text, Exception? Exception)> Entries { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) {
+            var values = state is IEnumerable<KeyValuePair<string, object?>> pairs ? string.Join("|", pairs.Select(pair => $"{pair.Key}={pair.Value}")) : "";
+            Entries.Add((logLevel, formatter(state, exception) + "\n" + values, exception));
+        }
     }
 
     internal sealed class Recorder : IEventClient, ITelemetryChannel {

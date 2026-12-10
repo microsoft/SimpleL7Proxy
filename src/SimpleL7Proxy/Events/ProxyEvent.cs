@@ -73,6 +73,8 @@ namespace SimpleL7Proxy.Events
     /// Exposes the options for <see cref="ProxyEventInitializer"/> to read during config refresh.
     /// </summary>
     internal static IOptions<ProxyConfig> Options => _options;
+    /// <summary>The active export projection; logs reuse its opaque MID so they join exported events.</summary>
+    internal static EventExportPolicy ExportPolicy => _exportPolicy;
     private static readonly Uri LOCALHOSTURI = new Uri("http://localhost");
 
     // ── Per-event-type log routing ──

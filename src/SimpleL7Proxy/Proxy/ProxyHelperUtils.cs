@@ -5,6 +5,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
+using SimpleL7Proxy.Events;
 
 namespace SimpleL7Proxy.Proxy;
 
@@ -66,6 +67,25 @@ public static class ProxyHelperUtils
         LogHeaders(message.Headers, ">", logger);
         if (message.Content is not null)
             LogHeaders(message.Content.Headers, "  >", logger);
+    }
+
+    /// <summary>
+    /// Returns the request's exported opaque MID and validated route label for log correlation.
+    /// </summary>
+    internal static (string? Mid, string? Route) LogIdentifiers(RequestData? request) {
+        var route = request?.EventData?.ExportRoute;
+        return (ProxyEvent.ExportPolicy.Correlation(request?.MID), EventExportPolicy.IsLabel(route) ? route : null);
+    }
+
+    /// <summary>
+    /// Logs a request-scoped issue with metadata only: the proxy-generated GUID, the opaque MID, the validated
+    /// route label and the exception type. URLs, paths, user IDs and exception text or objects are never logged.
+    /// </summary>
+    internal static void LogRequestIssue(ILogger logger, LogLevel level, string summary, RequestData? request, Exception? error = null) {
+        var (mid, route) = LogIdentifiers(request);
+        var errorType = error is ProxyErrorException proxyError ? $"{nameof(ProxyErrorException)}.{proxyError.Type}" : error?.GetType().Name;
+        logger.Log(level, "{Summary} [Guid: {Guid}, MID: {MID}, Route: {MatchedRoute}, ErrorType: {ErrorType}]",
+            summary, request?.Guid, mid, route, errorType);
     }
 
     /// <summary>
