@@ -498,6 +498,87 @@ public sealed class AdmissionTests : IRegressionTestMetadata
     }
 
     [TestMethod]
+    [RegressionTestCase("admission-control", "Settlement uses the admission-time prices", "A price change or a revoked grant after dispatch never re-prices admitted work; the slot settles at the prices of the policy version that admitted it.")]
+    public async Task Settlement_UsesAdmissionPrices_AfterPolicyChange()
+    {
+        var prices = "\"priceUnit\": \"usdPerMillionTokens\", \"prices\": { \"gpt-4o\": { \"input\": 5, \"output\": 15 } },";
+        var repriced = "\"priceUnit\": \"usdPerMillionTokens\", \"prices\": { \"gpt-4o\": { \"input\": 50, \"output\": 150 } },";
+        var admitted = Policy(Scope(CallerA, "*", limits: "\"hourlyUsd\": 100"), prices: prices);
+        var expectedUsd = (1000 * 5m / 1_000_000m) + (2000 * 15m / 1_000_000m);
+
+        var (repricing, repricingLedger, _) = Create("enforce", admitted);
+        var first = (await repricing.EvaluateAsync(Input(CallerA, Body("gpt-4o", 500)))).Ticket!;
+        Assert.IsNull((await repricing.PrepareDispatchAsync(first, "gpt-4o", false)).Reason);
+        AdmissionController.EndAttempt(first, 200, succeeded: true);
+        Assert.IsTrue(repricing.TryActivatePolicy(Policy(Scope(CallerA, "*", limits: "\"hourlyUsd\": 100"), version: "v2", prices: repriced), out _));
+        await repricing.SettleFromUsageAsync(first, Usage(input: 1000, output: 2000), 200);
+        await repricing.CompleteAsync(first);
+
+        var (revoking, revokingLedger, _) = Create("enforce", admitted);
+        var second = (await revoking.EvaluateAsync(Input(CallerA, Body("gpt-4o", 500)))).Ticket!;
+        Assert.IsNull((await revoking.PrepareDispatchAsync(second, "gpt-4o", false)).Reason);
+        AdmissionController.EndAttempt(second, 200, succeeded: true);
+        Assert.IsTrue(revoking.TryActivatePolicy(Policy(Scope(CallerB, "*", limits: "\"hourlyTokens\": 100"), version: "v2"), out _));
+        await revoking.SettleFromUsageAsync(second, Usage(input: 1000, output: 2000), 200);
+        await revoking.CompleteAsync(second);
+
+        var repricedUsage = Usage(repricingLedger, CallerA, "*");
+        var revokedUsage = Usage(revokingLedger, CallerA, "*");
+        Assert.AreEqual((expectedUsd, expectedUsd, 3000L), (repricedUsage.Usd, revokedUsage.Usd, revokedUsage.Tokens));
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "A later price never prices an unpriced admission", "Work admitted without a known price stays retained as unpriced tokens even when a later policy version adds a price.")]
+    public async Task Settlement_PriceAddedAfterAdmission_StaysUnpricedAndRetained()
+    {
+        var body = Body("mystery-model", 50);
+        var limits = "\"hourlyUsd\": 1";
+        var (observer, ledger, _) = Create(
+            "observe",
+            Policy(Scope(CallerA, "*", limits: limits), prices: "\"priceUnit\": \"usdPerToken\", \"prices\": { \"gpt-4o\": { \"input\": 0.00001, \"output\": 0.0001 } },"));
+        var ticket = (await observer.EvaluateAsync(Input(CallerA, body))).Ticket!;
+        Assert.IsNull((await observer.PrepareDispatchAsync(ticket, "mystery-model", false)).Reason);
+        AdmissionController.EndAttempt(ticket, 200, succeeded: true);
+        Assert.IsTrue(observer.TryActivatePolicy(
+            Policy(Scope(CallerA, "*", limits: limits), version: "v2", prices: "\"priceUnit\": \"usdPerToken\", \"prices\": { \"mystery-model\": { \"input\": 0.00001, \"output\": 0.0001 } },"),
+            out _));
+        await observer.SettleFromUsageAsync(ticket, Usage(input: 10, output: 20), 200);
+        await observer.CompleteAsync(ticket);
+
+        var usage = Usage(ledger, CallerA, "*");
+        Assert.AreEqual((0m, Estimate(body, 50)), (usage.Usd, usage.UnpricedTokens));
+    }
+
+    [TestMethod]
+    [RegressionTestCase("admission-control", "A slot is charged as the model it was quoted for", "A substituted dispatch settles at the substitute's admission-time price, and a refused later dispatch never changes the model an earlier slot is charged as.")]
+    public async Task ModelSubstitution_ChargesTheQuotedModelAtAdmissionPrices()
+    {
+        var prices = "\"priceUnit\": \"usdPerMillionTokens\", \"prices\": { \"gpt-4o\": { \"input\": 5, \"output\": 15 }, \"gpt-4o-mini\": { \"input\": 1, \"output\": 2 } },";
+        var raised = "\"priceUnit\": \"usdPerMillionTokens\", \"prices\": { \"gpt-4o\": { \"input\": 5, \"output\": 15 }, \"gpt-4o-mini\": { \"input\": 100, \"output\": 200 } },";
+        var admitted = Policy(Scope(CallerA, "*", limits: "\"hourlyUsd\": 100"), prices: prices);
+
+        var (substituting, substitutingLedger, _) = Create("enforce", admitted);
+        var substituted = (await substituting.EvaluateAsync(Input(CallerA, Body("gpt-4o", 500)))).Ticket!;
+        Assert.IsNull((await substituting.PrepareDispatchAsync(substituted, "gpt-4o-mini", false)).Reason);
+        AdmissionController.EndAttempt(substituted, 200, succeeded: true);
+        Assert.IsTrue(substituting.TryActivatePolicy(Policy(Scope(CallerA, "*", limits: "\"hourlyUsd\": 100"), version: "v2", prices: raised), out _));
+        await substituting.SettleFromUsageAsync(substituted, Usage(input: 1000, output: 2000), 200);
+        await substituting.CompleteAsync(substituted);
+
+        var (refusing, refusingLedger, _) = Create("enforce", admitted);
+        var original = (await refusing.EvaluateAsync(Input(CallerA, Body("gpt-4o", 500)))).Ticket!;
+        Assert.IsNull((await refusing.PrepareDispatchAsync(original, "gpt-4o", false)).Reason);
+        AdmissionController.EndAttempt(original, 200, succeeded: true);
+        Assert.AreEqual("paid_attempts_exhausted", (await refusing.PrepareDispatchAsync(original, "gpt-4o-mini", false)).Reason);
+        await refusing.SettleFromUsageAsync(original, Usage(input: 1000, output: 2000), 200);
+        await refusing.CompleteAsync(original);
+
+        Assert.AreEqual(
+            ((1000 * 1m / 1_000_000m) + (2000 * 2m / 1_000_000m), "gpt-4o", (1000 * 5m / 1_000_000m) + (2000 * 15m / 1_000_000m)),
+            (Usage(substitutingLedger, CallerA, "*").Usd, original.DispatchModel, Usage(refusingLedger, CallerA, "*").Usd));
+    }
+
+    [TestMethod]
     [RegressionTestCase("admission-control", "Output bounds are required and capped", "Requests must carry an output bound within the grant; choice counts multiply the bound and invalid bounds are refused.")]
     public async Task OutputBounds_AreRequiredAndCapped()
     {

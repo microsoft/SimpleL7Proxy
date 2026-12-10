@@ -2,7 +2,7 @@
 
 | Attribute | Value |
 |-----------|-------|
-| **Version** | 1.0 |
+| **Version** | 1.1 |
 | **Last Updated** | 2026-12-10 |
 | **Owner** | SimpleL7Proxy maintainers |
 | **Review Cycle** | Quarterly |
@@ -115,7 +115,7 @@ client ──► listener ──► bearer validation ──► ADMISSION ─┬
 ```
 
 1. **Admit** — read the body (bounded), estimate tokens and cost, match scopes, and reserve slot 1 atomically across every key and window.
-2. **Dispatch check** — before each backend attempt, reuse an unused slot or reserve a new one up to `maxPaidAttempts`; refuse if the grant was revoked or a substituted model costs more than the reservation.
+2. **Dispatch check** — before each backend attempt, reuse an unused slot or reserve a new one up to `maxPaidAttempts`; refuse if the grant was revoked or a substituted model costs more than the reservation at the admission policy's prices.
 3. **Settle** — replace the reservation with reported usage, retain it when the provider may have worked, or release it when no provider work occurred.
 
 ---
@@ -170,6 +170,7 @@ slotTokens   = (inputTokens + outputTokens) × downstreamAttemptsPerDispatch
 - `attemptUsd = inputTokens × max(input, cachedInput) + outputTokens × output`; the slot amount multiplies this by `downstreamAttemptsPerDispatch`.
 - In enforce mode, a request for a model without a price is refused with `price_unknown` (403) whenever any matching scope has a dollar limit.
 - Exceeding a dollar limit is `budget_exceeded` (429).
+- **Prices are pinned to the policy version that admitted the request.** The reservation, any model-substitution quote and the settlement all use that version's prices; a later policy never re-prices admitted work. Grants are still re-checked against the active policy before each dispatch.
 
 > [!WARNING]
 > **Observe mode is not enforcement.** It admits unpriced requests, records their tokens as unpriced, and reports `would-deny` with reason `price_unknown`.
@@ -200,10 +201,13 @@ slotTokens   = (inputTokens + outputTokens) × downstreamAttemptsPerDispatch
 | Slot outcome | Settlement | Ledger effect |
 |---|---|---|
 | Never dispatched (refused, expired in queue, not enqueued) | Released | Reservation removed |
-| Response with reported usage | Actual | Reservation replaced by `max(total, input + output)` tokens and priced USD, plus the estimate for `downstreamAttemptsPerDispatch − 1` unreported attempts |
+| Response with reported usage | Actual | Reservation replaced by `max(total, input + output)` tokens, priced at the admission policy's price for the model that slot was dispatched with, plus the estimate for `downstreamAttemptsPerDispatch − 1` unreported attempts |
 | Response without reported usage, cancellation, timeout, network error, 408/499/5xx | Retained | Reservation stays charged |
 | Declined (300–499 except 408 and 499) with one downstream attempt | Slot reused or Released | Reservation reused for the next attempt or removed at request end |
-| Requested model has no price but the scope requires one | Retained | Reservation stays charged |
+| Dispatched model has no price in the admission policy but the scope requires one | Retained | Reservation stays charged, even if a later policy adds a price |
+
+> [!NOTE]
+> Each slot records the model it was dispatched with. A refused later dispatch, or a grant revoked after dispatch, never changes how an earlier slot is priced.
 
 > [!WARNING]
 > Retained reservations are conservative by design. Reconciling them with provider billing is a durable-ledger responsibility (see [Known Gaps](#known-gaps)).
@@ -340,6 +344,8 @@ Policy: caller `1111…` on `gpt-4o`, `hourlyTokens: 2000`, `hourlyUsd: 1.00`, p
 | Settings load from environment | `EnvironmentVariables_ConfigureAdmission` | Every admission variable applied |
 | Slow uploads never block the listener | `Admission_SlowUpload_DoesNotBlockOtherRequests` (integration) | Another request is answered while one upload stalls |
 | Duplicate properties cannot hide a bound | `DuplicateProperties_AreRefusedAsAmbiguous` | 400 `request_ambiguous`, nothing reserved |
+| Settlement never uses a later policy's prices | `Settlement_UsesAdmissionPrices_AfterPolicyChange`, `Settlement_PriceAddedAfterAdmission_StaysUnpricedAndRetained` | Admission-time USD after a price change or revocation; unpriced admissions stay retained |
+| A slot is charged as the model it was quoted for | `ModelSubstitution_ChargesTheQuotedModelAtAdmissionPrices` | Substitute settled at its admission-time price; a refused later dispatch does not change an earlier slot's model |
 
 Run: `dotnet test/RegressionTests/bin/Debug/net10.0/SimpleL7Proxy.Test.dll --filter "FullyQualifiedName~Admission"` after building the test project. The integration case requires Python 3 (`CIRCUIT_BREAKER_TEST_PYTHON`) and permission to bind a local HTTP listener.
 
@@ -364,3 +370,4 @@ Run: `dotnet test/RegressionTests/bin/Debug/net10.0/SimpleL7Proxy.Test.dll --fil
 | Version | Date | Changes | Author |
 |---------|------|---------|--------|
 | 1.0 | 2026-12-10 | Initial admission-time token limits and dollar budgets | SimpleL7Proxy maintainers |
+| 1.1 | 2026-12-10 | Prices pinned to the admitting policy version; each slot settles as the model it was dispatched with | SimpleL7Proxy maintainers |
