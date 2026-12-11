@@ -1,14 +1,10 @@
 # Understanding the SimpleL7Proxy
 
-The SimpleL7Proxy sits in front of your endpoints and manages the lifecycle of an AI request from arrival through execution, retry, and completion. The goal is to stay out of your way when things are calm and keep you online when they aren’t. At its simplest, the proxy can be configured as an simple LLM router: handling the authentication layer and retry logic while simultenously running thousands of requests. 
+SimpleL7Proxy sits between callers and AI endpoints to govern each request with low latency from arrival through completion. Built strictly on Microsoft libraries with no third-party dependencies, it provides a single control plane that safeguards uptime, security, and spend while keeping client applications lean.
 
-The proxy also includes toggleable features such as observability, user-profile enrichment and rules, priority-based queueing, token usage accounting and cost tracking, quota enforcement, model routing and substitution, LLM API response-format mapping, and asynchronous processing for long-running requests.
+At its baseline, SimpleL7Proxy acts as a low-latency, resilient router across enterprise-scale concurrent loads. Beyond that core, you can enable optional capabilities—including user profiles, token quotas and budgets, priority levels, fair-share queueing, smart failover, long-running async processing, autoscaling resiliency, and end-to-end observability—to match your workload as traffic grows.
 
-When traffic hits, the proxy checks credentials, drops junk requests, and lines up priority work before anything reaches an expensive model. The proxy then steps in to enforce your budget and rate rules—absorbing sudden spikes, blocking runaway usage, or failing over to another model if an upstream provider chokes. You get responses back immediately or via asynchronous notification if they are taking too long. You get full traces and exact token costs attached so you’re never guessing what happened or what it cost.
-
-Under the hood, it keeps a constant pulse on backend health—failing over across regions when a region goes dark, and automatically shifting slow jobs to background processing so connections don't time out. Every routing choice, latency spike, and token spent gets logged for clean debugging and audit trails. And because it runs on Azure Container Apps, capacity scales up and down automatically with your traffic.
-
-The included metrics server uses your model costs and tracks usage for every request, acting as the tokenomics gate.
+Without a shared proxy, each client must independently manage its own credentials, retries, and failover. That fragmented approach scatters secrets across applications and risks self-inflicted retry storms whenever upstream endpoints slow down. Most importantly, independent clients cannot enforce shared token limits or spend budgets—a role that requires a central gatekeeper and metrics server.
 
 <img alt="architecture" src="../assets/concepts/arch.png" />
 
