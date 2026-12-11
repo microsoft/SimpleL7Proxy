@@ -21,7 +21,7 @@ public static class LLMHandler
 
         var fieldSnapshot = fields as IReadOnlyList<KeyValuePair<string, string>> ?? fields.ToArray();
 
-        if (!TryGetUsage(provider, fieldSnapshot, out var usage))
+        if (!TryGetUsage(provider, fieldSnapshot, out var usage, out _))
         {
             return new LLMStats();
         }
@@ -101,43 +101,64 @@ public static class LLMHandler
             ?? fields.ToArray();
 
         var detectedProvider = ModelMap.GetUsageProvider(model);
-
-        if (detectedProvider != UsageProvider.Unknown &&
-            TryGetUsage(
-                detectedProvider,
-                fieldSnapshot,
-                out usage))
-        {
-            return true;
-        }
+        usage = default;
+        var found = false;
 
         foreach (var provider in Enum.GetValues<UsageProvider>())
         {
-            if (provider == UsageProvider.Unknown ||
-                provider == detectedProvider)
+            if (provider == UsageProvider.Unknown)
             {
                 continue;
             }
 
-            if (TryGetUsage(provider, fieldSnapshot, out usage))
+            var matched = TryGetUsage(provider, fieldSnapshot, out var candidate, out var invalid);
+            if (invalid)
             {
-                return true;
+                usage = default;
+                return false;
+            }
+
+            if (matched && (!found || provider == detectedProvider))
+            {
+                usage = candidate;
+                found = true;
             }
         }
 
-        usage = default;
-        return false;
+        return found;
     }
 
     private static bool TryGetUsage(
         UsageProvider provider,
         IReadOnlyList<KeyValuePair<string, string>> fields,
-        out UsageResult usage)
+        out UsageResult usage,
+        out bool invalid)
     {
         usage = default;
+        invalid = false;
+
+        if (fields.Any(field =>
+            field.Key.Equals("Usage.ParseError", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(field.Value) ||
+            field.Key.Equals("Usage.Available", StringComparison.OrdinalIgnoreCase) &&
+                bool.TryParse(field.Value, out var available) && !available))
+        {
+            invalid = true;
+            return false;
+        }
 
         if (!ModelMap.TryGetUsageFields(provider, out var fieldMap))
         {
+            return false;
+        }
+
+        var paths = fieldMap.PromptTokens.Concat(fieldMap.CompletionTokens).Concat(fieldMap.CachedTokens)
+            .Concat(fieldMap.TotalTokens).Concat(fieldMap.ReasoningTokens).Concat(fieldMap.CacheCreationTokens);
+        if (fields.Any(field => paths.Any(path => MatchesPath(field.Key, path)) &&
+            (!long.TryParse(field.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) ||
+                value < 0 || value > int.MaxValue)))
+        {
+            // A different provider must not reinterpret invalid mapped counters as valid usage.
+            invalid = true;
             return false;
         }
 
@@ -148,7 +169,7 @@ public static class LLMHandler
         var reasoningFound = TryReadMaximum( fields, fieldMap.ReasoningTokens,out var reasoningTokens);
         var cacheCreationFound = TryReadMaximum( fields, fieldMap.CacheCreationTokens, out var cacheCreationTokens);
 
-        if (!promptFound && !cachedFound && !completionFound && !totalFound && !reasoningFound && !cacheCreationFound)
+        if (!promptFound || !completionFound)
         {
             return false;
         }
@@ -166,6 +187,13 @@ public static class LLMHandler
         if (!totalFound)
         {
             totalTokens = promptTokens + completionTokens;
+        }
+
+        if (cachedTokens > promptTokens || promptTokens > int.MaxValue || completionTokens > int.MaxValue ||
+            totalTokens > int.MaxValue)
+        {
+            invalid = true;
+            return false;
         }
 
         usage = new UsageResult( provider, promptTokens, cachedTokens, completionTokens, totalTokens,
@@ -191,7 +219,7 @@ public static class LLMHandler
                         field.Value,
                         NumberStyles.Integer,
                         CultureInfo.InvariantCulture,
-                        out var parsedValue))
+                        out var parsedValue) || parsedValue < 0 || parsedValue > int.MaxValue)
                 {
                     continue;
                 }

@@ -95,11 +95,14 @@ public sealed class TokenomicsSummaryEvent : ProxyEvent
         this["LatencyMs"] = Format(duration.TotalMilliseconds);
         this["BackendAttempts"] = Format(backendAttempts);
         this["LifetimeBackendAttempts"] = Format(lifetimeBackendAttempts);
-        this["UsageAvailable"] = Format(usage != null);
-        this["InputTokens"] = Format(usage?.InputTokens ?? 0);
-        this["CachedTokens"] = Format(usage?.CachedTokens ?? 0);
-        this["OutputTokens"] = Format(usage?.OutputTokens ?? 0);
-        this["Cost"] = Format(usage?.Cost ?? 0);
+        this["UsageAvailable"] = Format(usage?.UsageAvailable == true);
+        if (usage?.UsageAvailable == true)
+        {
+            this["InputTokens"] = Format(usage.InputTokens);
+            this["CachedTokens"] = Format(usage.CachedTokens);
+            this["OutputTokens"] = Format(usage.OutputTokens);
+            this["Cost"] = Format(usage.Cost);
+        }
         this["IsJailbreakDetected"] = Format(usage?.IsJailbreakDetected ?? false);
         this["IsContentFiltered"] = Format(usage?.IsContentFiltered ?? false);
 
@@ -121,6 +124,10 @@ public sealed class TokenomicsSummaryEvent : ProxyEvent
         TryRemove("BackendCallAllowed", out _);
         TryRemove("RetryAfterMs", out _);
         TryRemove("LocalStatusCode", out _);
+        TryRemove("InputTokens", out _);
+        TryRemove("CachedTokens", out _);
+        TryRemove("OutputTokens", out _);
+        TryRemove("Cost", out _);
 
         Interlocked.Exchange(ref _emitted, 0);
     }
@@ -147,9 +154,6 @@ public sealed class TokenomicsSummaryEvent : ProxyEvent
         this["BackendAttempts"] = Format(backendAttempts);
         this["LifetimeBackendAttempts"] = Format(lifetimeBackendAttempts);
         this["UsageAvailable"] = "false";
-        this["InputTokens"] = "0";
-        this["CachedTokens"] = "0";
-        this["OutputTokens"] = "0";
         this["IsJailbreakDetected"] = "false";
         this["IsContentFiltered"] = "false";
         this["Error"] = error;

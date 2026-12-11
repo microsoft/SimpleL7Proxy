@@ -135,6 +135,13 @@ public sealed class UsageStreamProcessorTests
         Assert.AreEqual(35, usage.OutputTokens);
         Assert.AreEqual(3, usage.CachedTokens);
         Assert.AreEqual("True", stats["Usage.Available"]);
+        var modelUsage = LLMHandler.PopulateUsage("claude-sonnet-4-5", stats);
+        Assert.IsTrue(modelUsage.UsageAvailable);
+        Assert.AreEqual(UsageProvider.Anthropic, modelUsage.Provider);
+        Assert.AreEqual(17, modelUsage.InputTokens);
+        Assert.AreEqual(35, modelUsage.OutputTokens);
+        Assert.AreEqual(3, modelUsage.CachedTokens);
+        Assert.AreEqual(4, modelUsage.CacheCreationTokens);
     }
 
     [TestMethod]
@@ -201,10 +208,91 @@ public sealed class UsageStreamProcessorTests
         Assert.IsFalse(stats.ContainsKey("Usage.Total_Tokens"));
     }
 
+    [TestMethod]
+    [DataRow("\"usage\": {\"prompt_tokens\": 11, \"completion_tokens\": 7, \"total_tokens\": 18}", true)]
+    [DataRow("\"usage\": {\"prompt_tokens\": 11}", false)]
+    [DataRow("\"usage\": {\"completion_tokens\": 7}", false)]
+    [DataRow("\"usage\": {\"prompt_tokens\": null, \"completion_tokens\": 7}", false)]
+    [DataRow("\"usage\": {\"prompt_tokens\": 2147483648, \"completion_tokens\": 7}", false)]
+    [DataRow("\"object\": \"chat.completion\"", false)]
+    public async Task OpenAIProcessor_ForwardsOnlyCountersPresentOnTheWire(string tail, bool available)
+    {
+        var body = "{\"id\": \"chatcmpl-fixture\", \"choices\": [{\"index\": 0, \"message\": " +
+            "{\"role\": \"assistant\", \"content\": \"fixture-sentinel-response\"}}], " + tail + "}";
+        using var processor = new OpenAIProcessor();
+        var (_, stats) = await ProcessAsync(processor, body);
+        var usage = LLMHandler.PopulateUsage("gpt-4o", stats);
+
+        Assert.AreEqual(available, usage.UsageAvailable);
+        foreach (var counter in new[] { "prompt_tokens", "completion_tokens", "total_tokens" })
+        {
+            if (!tail.Contains($"\"{counter}\": "))
+            {
+                Assert.IsFalse(stats.ContainsKey("Usage." + counter), counter);
+            }
+        }
+        if (available)
+        {
+            Assert.AreEqual(11, usage.InputTokens);
+            Assert.AreEqual(7, usage.OutputTokens);
+            Assert.AreEqual(18, usage.TotalTokens);
+        }
+    }
+
     private static async Task<(string Output, Dictionary<string, string> Stats)> ProcessAsync(string responseBody)
     {
         using var processor = new TokenomicsProcessor();
         return await ProcessAsync(processor, responseBody);
+    }
+
+    [TestMethod]
+    [DataRow("{\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0}}", true)]
+    [DataRow("{\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}", true)]
+    [DataRow("{\"usage\":{\"prompt_tokens\":10}}", false)]
+    [DataRow("{\"usage\":{\"completion_tokens\":2}}", false)]
+    [DataRow("{\"usage\":{\"total_tokens\":12}}", false)]
+    [DataRow("{\"usage\":{\"prompt_tokens\":-1,\"completion_tokens\":2}}", false)]
+    [DataRow("{\"usage\":{\"prompt_tokens\":2147483648,\"completion_tokens\":2}}", false)]
+    [DataRow("{\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":-1}}}", false)]
+    [DataRow("{\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":11}}}", false)]
+    [DataRow("{\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}", false)]
+    public async Task UsageAvailability_RequiresCompleteValidUsageWithoutChangingResponse(string body, bool available)
+    {
+        var (output, stats) = await ProcessAsync(body);
+        Assert.AreEqual(body, output);
+        Assert.AreEqual(available, LLMHandler.PopulateUsage("gpt-4o", stats).UsageAvailable);
+    }
+
+    [TestMethod]
+    [DataRow(-1L, false)]
+    [DataRow(11L, false)]
+    [DataRow(2147483648L, false)]
+    [DataRow(2L, true)]
+    public void ResponsesUsage_InvalidCacheCannotFallBackToAnotherProvider(long cachedTokens, bool available)
+    {
+        var fields = new Dictionary<string, string> {
+            ["Usage.Input_Tokens"] = "10",
+            ["Usage.Output_Tokens"] = "2",
+            ["Usage.Input_Tokens_Details.Cached_Tokens"] = cachedTokens.ToString(System.Globalization.CultureInfo.InvariantCulture)
+        };
+        foreach (var (model, provider) in new[] {
+            ("gpt-4o", UsageProvider.OpenAI),
+            ("gemini-2.5-pro", UsageProvider.OpenAI),
+            ("unknown-model", UsageProvider.OpenAI),
+            ("claude-sonnet-4-5", UsageProvider.Anthropic),
+            ("decision-1", UsageProvider.SystemOne)
+        })
+        {
+            var usage = LLMHandler.PopulateUsage(model, fields);
+            Assert.AreEqual(available, usage.UsageAvailable, model);
+            if (available)
+            {
+                Assert.AreEqual(provider, usage.Provider, model);
+                Assert.AreEqual(10, usage.InputTokens, model);
+                Assert.AreEqual(2, usage.OutputTokens, model);
+                Assert.AreEqual(provider == UsageProvider.OpenAI ? cachedTokens : 0L, (long)usage.CachedTokens, model);
+            }
+        }
     }
 
     private static async Task<(string Output, Dictionary<string, string> Stats)> ProcessAsync(

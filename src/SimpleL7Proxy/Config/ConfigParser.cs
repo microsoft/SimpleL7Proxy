@@ -116,6 +116,7 @@ public static class ConfigParser
         ("EVENT_LOGGERS", "EventLoggers"),
         ("EVENT_HEADERS", "EventHeaders"),
         ("EventModelLabels", "EventModelLabels"),
+        ("ObserveRequestMetadata", "ObserveRequestMetadata"),
         ("EventUserAliasKey", "EventUserAliasKey"),
         ("LocalEventDebug", "LocalEventDebug"),
         ("LOGTOFILE", "LogToFile"),

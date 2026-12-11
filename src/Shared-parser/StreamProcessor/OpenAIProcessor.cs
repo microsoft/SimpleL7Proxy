@@ -24,16 +24,13 @@ namespace SimpleL7Proxy.StreamProcessor
                 var jsonNode = ParseJsonLine(primaryLine);
                 if (jsonNode?["usage"] is JsonObject usage)
                 {
-                    data["Completion_Tokens"] = ExtractTokenCount(usage, "completion_tokens");
-                    data["Prompt_Tokens"] = ExtractTokenCount(usage, "prompt_tokens");
-                    data["Total_Tokens"] = ExtractTokenCount(usage, "total_tokens");
-                }
-                else
-                {
-                    // Set defaults if usage is not present
-                    data["Completion_Tokens"] = "0";
-                    data["Prompt_Tokens"] = "0";
-                    data["Total_Tokens"] = "0";
+                    // Forward only counters present on the wire; absent usage is unknown, not measured zero.
+                    if (usage["completion_tokens"] is not null)
+                        data["Completion_Tokens"] = ExtractTokenCount(usage, "completion_tokens");
+                    if (usage["prompt_tokens"] is not null)
+                        data["Prompt_Tokens"] = ExtractTokenCount(usage, "prompt_tokens");
+                    if (usage["total_tokens"] is not null)
+                        data["Total_Tokens"] = ExtractTokenCount(usage, "total_tokens");
                 }
             }
             catch (Exception ex)
