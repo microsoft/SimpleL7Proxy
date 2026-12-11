@@ -1,10 +1,10 @@
 # Understanding the SimpleL7Proxy
 
-SimpleL7Proxy sits between callers and AI endpoints to govern each request with low latency from arrival through completion. Built strictly on Microsoft libraries with no third-party dependencies, it provides a single control plane that safeguards uptime, security, and spend while keeping client applications lean.
+SimpleL7Proxy sits between callers and AI endpoints to govern each request with low latency from arrival through completion. Built strictly on Microsoft libraries with no third-party dependencies, it provides a single control plane that safeguards uptime, security, and spend without requiring changes to the client applications.
 
-At its baseline, SimpleL7Proxy acts as a low-latency, resilient router across enterprise-scale concurrent loads. Beyond that core, you can enable optional capabilities—including user profiles, token quotas and budgets, priority levels, fair-share queueing, smart failover, long-running async processing, autoscaling resiliency, and end-to-end observability—to match your workload as traffic grows.
+At its baseline, SimpleL7Proxy is a low-latency, resilient router that can service enterprise-scale loads. Beyond that core, you can enable optional capabilities—including user profiles, token quotas and budgets, priority levels, fair-share queueing, smart failover, long-running async processing, autoscaling resiliency, and end-to-end observability—to match your workload as traffic grows.
 
-Without a shared proxy, each client must independently manage its own credentials, retries, and failover. That fragmented approach scatters secrets across applications and risks self-inflicted retry storms whenever upstream endpoints slow down. Most importantly, independent clients cannot enforce shared token limits or spend budgets—a role that requires a central gatekeeper and metrics server.
+Without a shared proxy, each client must independently manage its own credentials, retries, and failover. That fragmented approach scatters secrets across applications and risks self-inflicted retry storms whenever upstream endpoints slow down. Most importantly, independent clients cannot enforce shared governance such as token limits or spend budgets—a role that requires a central gatekeeper and metrics server.
 
 <img alt="architecture" src="../assets/concepts/arch.png" />
 
