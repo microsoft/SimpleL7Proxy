@@ -44,29 +44,31 @@ Start SimpleL7Proxy locally and verify that its HTTP listener responds before co
   </tbody>
 </table>
 
-> [!TIP]
-> If a command is not found, install the corresponding prerequisite before continuing. For Docker daemon connection errors, start Docker and confirm that `docker info` succeeds.
-
 <details>
 <summary><strong>Build and run with .NET</strong></summary>
 
 <a id="build-and-run-with-net"></a>
 
-**Use .NET to build and run your checkout directly on your machine.**
+**We'll compile and run the code using .NET and end up with a proxy listening on port `8000`.**
 
-Clone the repository, or use your existing checkout and start at `export Port=8000` from its root. Keep this terminal open while you verify the proxy from another terminal.
+If you already have a checkout, open its root and start at `export Port=8000`. Keep this terminal open while you verify the proxy from another terminal.
 
 ```bash
+# Download the source and enter the repository.
 git clone https://github.com/microsoft/SimpleL7Proxy.git
 cd SimpleL7Proxy
+
+# Select the port the proxy will listen on.
 export Port=8000
+
+# Restore dependencies, compile the project, and start the proxy.
 dotnet run --project src/SimpleL7Proxy/SimpleL7Proxy.csproj
 ```
 
 Press `Ctrl+C` in this terminal when you want to stop the proxy.
 
 > [!NOTE]
-> If startup reports an address-in-use error, choose an unused `Port` and run the command again. Use that same port for verification.
+> If `dotnet` is not found, install the .NET 10 SDK. If startup reports an address-in-use error, choose an unused `Port` and run the command again. Use that same port for verification.
 
 [Next: How do I know it worked?](#how-do-i-know-it-worked)
 
@@ -77,23 +79,30 @@ Press `Ctrl+C` in this terminal when you want to stop the proxy.
 
 <a id="build-and-run-with-docker"></a>
 
-**Use Docker to build your checkout into a local image, then run that image.**
+**We'll build a Docker image from the code and run it, with the proxy available on host port `8000`.**
 
-Clone the repository, or use your existing checkout and start at `docker build` from its root. The build context is `src`, which includes the proxy and its shared projects.
+If you already have a checkout, open its root and start at `docker build`. Docker runs the .NET build inside the SDK image.
 
 ```bash
+# Download the source and enter the repository.
 git clone https://github.com/microsoft/SimpleL7Proxy.git
 cd SimpleL7Proxy
+
+# Build a local image using src, including the proxy and its shared projects.
 docker build --file src/SimpleL7Proxy/Dockerfile --tag simplel7proxy:local src
+
+# Select the listener port inside the container and the port on your host.
 export Port=8000
 export HOST_PORT=8000
+
+# Start the local image and publish the listener on your host's loopback address.
 docker run --rm --env Port="${Port}" --publish "127.0.0.1:${HOST_PORT}:${Port}" simplel7proxy:local
 ```
 
 Rebuild the image after editing the source, then rerun the container to try your changes. Press `Ctrl+C` to stop it; `--rm` removes the container after it exits.
 
 > [!TIP]
-> If Docker reports a missing build input, confirm that you are in the repository root and that the build command ends with `src`.
+> For Docker daemon connection errors, start Docker and confirm that `docker info` succeeds. If Docker reports a missing build input, confirm that you are in the repository root and that the build command ends with `src`.
 
 [Next: How do I know it worked?](#how-do-i-know-it-worked)
 
@@ -104,12 +113,22 @@ Rebuild the image after editing the source, then rerun the container to try your
 
 <a id="run-the-prebuilt-docker-image"></a>
 
-**Run release `v2.3.0` using the published container image.**
+**We'll download and run the prebuilt Docker image, with the proxy available on host port `8000`.**
+
+Keep this terminal open while you verify the proxy from another terminal.
 
 ```bash
+# Download the published release from the public container registry.
+docker pull publicnvmacr.azurecr.io/simplel7proxy:v2.3.0
+
+# Select the listener port inside the container and the port on your host.
 export Port=8000
 export HOST_PORT=8000
-docker run --rm --env Port="${Port}" --publish "127.0.0.1:${HOST_PORT}:${Port}" publicnvmacr.azurecr.io/simplel7proxy:v2.3.0
+
+# Start the published image and publish the listener on your host's loopback address.
+docker run --rm --env Port="${Port}" \
+  --publish "127.0.0.1:${HOST_PORT}:${Port}" \
+  publicnvmacr.azurecr.io/simplel7proxy:v2.3.0
 ```
 
 `Port` sets the listener inside the container; `HOST_PORT` selects the port you call from your host. The mapping binds to `127.0.0.1` for local access. To use host port `8080`, set `HOST_PORT=8080` before running the command.
@@ -117,7 +136,7 @@ docker run --rm --env Port="${Port}" --publish "127.0.0.1:${HOST_PORT}:${Port}" 
 Press `Ctrl+C` in this terminal to stop the proxy. The `--rm` option removes the container after it exits.
 
 > [!TIP]
-> If Docker reports that the host port is already allocated, choose an unused `HOST_PORT` and rerun the container command. Keep `Port` unchanged unless you also want to change the listener inside the container.
+> For Docker daemon connection errors, start Docker and confirm that `docker info` succeeds. If Docker reports that the host port is already allocated, choose an unused `HOST_PORT` and rerun the container command.
 
 [Next: How do I know it worked?](#how-do-i-know-it-worked)
 
@@ -128,7 +147,7 @@ Press `Ctrl+C` in this terminal to stop the proxy. The `--rm` option removes the
 
 <a id="how-do-i-know-it-worked"></a>
 
-**A `200 OK` response from `/liveness` confirms that the proxy is responding.**
+The proxy should now be running. Although it doesn't know about any backends yet, it will respond to the health probes. **Let's test the probes.**
 
 In the second terminal, set `HOST_PORT` to the port curl will call. For the .NET path, use your selected `Port`; for either Docker path, use the published host port.
 
