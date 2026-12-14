@@ -8,36 +8,57 @@ Start SimpleL7Proxy locally and verify that its HTTP listener responds before co
 - **Confirm that `/liveness` returns `200 OK` on port `8000`.**
 - Next, connect a backend, check readiness, and send a request through the proxy.
 
-## What do I need installed?
+## Which local run option should I choose?
 
-**Install the tools for your chosen runtime.**
+**Choose an option below to jump to its steps.** All three use Bash, curl, and port `8000` in these examples.
 
-- For all three paths: Bash to run the examples and curl to verify the listener.
-- To build with .NET: [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) and Git to clone the repository.
-- To build with Docker: [Docker](https://docs.docker.com/get-docker/) with a running daemon, and Git to clone the repository. The build uses the .NET SDK inside Docker.
-- To run the prebuilt image: Docker with a running daemon.
+<table width="100%">
+  <thead>
+    <tr>
+      <th width="33.33%">Build with .NET</th>
+      <th width="33.33%">Build with Docker</th>
+      <th width="33.33%">Run the prebuilt Docker image</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Benefit:</strong> Build and run source changes directly on your machine.</td>
+      <td><strong>Benefit:</strong> Build and test source changes in a container.</td>
+      <td><strong>Benefit:</strong> Try a published release without cloning or building.</td>
+    </tr>
+    <tr>
+      <td><strong>Tradeoff:</strong> Install the .NET SDK on your machine.</td>
+      <td><strong>Tradeoff:</strong> Rebuild the image to try source changes.</td>
+      <td><strong>Tradeoff:</strong> To try source changes, switch to a build option.</td>
+    </tr>
+    <tr>
+      <td><strong>Install:</strong> <a href="https://dotnet.microsoft.com/download/dotnet/10.0">.NET 10 SDK</a> and Git.</td>
+      <td><strong>Install:</strong> <a href="https://docs.docker.com/get-docker/">Docker</a> and Git. Start the Docker daemon; the build uses the .NET SDK inside Docker.</td>
+      <td><strong>Install:</strong> <a href="https://docs.docker.com/get-docker/">Docker</a> and start its daemon.</td>
+    </tr>
+    <tr>
+      <td><a href="#build-and-run-with-net">Show .NET steps</a></td>
+      <td><a href="#build-and-run-with-docker">Show Docker build steps</a></td>
+      <td><a href="#run-the-prebuilt-docker-image">Show prebuilt image steps</a></td>
+    </tr>
+  </tbody>
+</table>
 
 > [!TIP]
 > If a command is not found, install the corresponding prerequisite before continuing. For Docker daemon connection errors, start Docker and confirm that `docker info` succeeds.
 
-## How do I run my code changes or try the published image?
+<details>
+<summary><strong>Build and run with .NET</strong></summary>
 
-**Choose one of three paths; all examples use port `8000`.**
+<a id="build-and-run-with-net"></a>
 
-For either build path, open your existing repository root or clone the repository with these commands. To use the prebuilt image, skip to [Run the prebuilt Docker image](#run-the-prebuilt-docker-image).
+**Use .NET to build and run your checkout directly on your machine.**
+
+Clone the repository, or use your existing checkout and start at `export Port=8000` from its root. Keep this terminal open while you verify the proxy from another terminal.
 
 ```bash
 git clone https://github.com/microsoft/SimpleL7Proxy.git
 cd SimpleL7Proxy
-```
-
-### Build and run with .NET
-
-**Use .NET to build and run your checkout directly on your machine.**
-
-Set the listener port before starting the process. Keep this terminal open while you verify it from another terminal.
-
-```bash
 export Port=8000
 dotnet run --project src/SimpleL7Proxy/SimpleL7Proxy.csproj
 ```
@@ -47,13 +68,22 @@ Press `Ctrl+C` in this terminal when you want to stop the proxy.
 > [!NOTE]
 > If startup reports an address-in-use error, choose an unused `Port` and run the command again. Use that same port for verification.
 
-### Build and run with Docker
+[Next: How do I know it worked?](#how-do-i-know-it-worked)
+
+</details>
+
+<details>
+<summary><strong>Build and run with Docker</strong></summary>
+
+<a id="build-and-run-with-docker"></a>
 
 **Use Docker to build your checkout into a local image, then run that image.**
 
-Run these commands from the repository root. The build context is `src`, which includes the proxy and its shared projects.
+Clone the repository, or use your existing checkout and start at `docker build` from its root. The build context is `src`, which includes the proxy and its shared projects.
 
 ```bash
+git clone https://github.com/microsoft/SimpleL7Proxy.git
+cd SimpleL7Proxy
 docker build --file src/SimpleL7Proxy/Dockerfile --tag simplel7proxy:local src
 export Port=8000
 export HOST_PORT=8000
@@ -65,7 +95,14 @@ Rebuild the image after editing the source, then rerun the container to try your
 > [!TIP]
 > If Docker reports a missing build input, confirm that you are in the repository root and that the build command ends with `src`.
 
-### Run the prebuilt Docker image
+[Next: How do I know it worked?](#how-do-i-know-it-worked)
+
+</details>
+
+<details>
+<summary><strong>Run the prebuilt Docker image</strong></summary>
+
+<a id="run-the-prebuilt-docker-image"></a>
 
 **Run release `v2.3.0` using the published container image.**
 
@@ -82,7 +119,14 @@ Press `Ctrl+C` in this terminal to stop the proxy. The `--rm` option removes the
 > [!TIP]
 > If Docker reports that the host port is already allocated, choose an unused `HOST_PORT` and rerun the container command. Keep `Port` unchanged unless you also want to change the listener inside the container.
 
-## How do I know it worked?
+[Next: How do I know it worked?](#how-do-i-know-it-worked)
+
+</details>
+
+<details>
+<summary><strong>How do I know it worked?</strong></summary>
+
+<a id="how-do-i-know-it-worked"></a>
 
 **A `200 OK` response from `/liveness` confirms that the proxy is responding.**
 
@@ -118,5 +162,7 @@ flowchart LR
 > For connection refused, check the first terminal for startup errors and confirm that curl uses the selected host port. For readiness `503`, configure a backend if none is active; otherwise, inspect the readiness response and proxy logs to identify the startup or health check that needs attention.
 
 Next, [connect the local LLM Simulator](../getting-started/connect-llm-simulator.md) or [connect an Azure model endpoint](../getting-started/connect-endpoint.md), then repeat the readiness check.
+
+</details>
 
 [Back to Contributing](../contributing/README.md)
