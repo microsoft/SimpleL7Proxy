@@ -4,57 +4,70 @@ Start SimpleL7Proxy locally and verify that its HTTP listener responds before co
 
 ## TL;DR
 
-- **Liveness confirms the listener responds; it does not prove that requests can reach a backend.**
-- Choose .NET to run your local source changes, or Docker to run the pinned published image.
-- Check the listener from a second terminal, then configure a backend and check readiness.
+- Build your checkout with .NET, build it into a Docker image, or run the prebuilt Docker image.
+- **Confirm that `/liveness` returns `200 OK` on port `8000`.**
+- Next, connect a backend, check readiness, and send a request through the proxy.
 
-| Setting or example value | Default or selected value | Meaning | Apply a change |
-|---|---|---|---|
-| `Port` environment variable | Default: `8000` | Proxy listener port; also the container-side port when using Docker | Restart the proxy (cold setting) |
-| `HOST_PORT` shell variable | Example: `8000` | Docker host port used by curl; not a proxy setting | Recreate the container with the new publish mapping |
-| Container image | Pinned example: `publicnvmacr.azurecr.io/simplel7proxy:v2.3.0` | Published release, not your local checkout | Recreate the container with the selected image |
+## What do I need installed?
 
-Units used in this doc: port values are TCP port numbers.
+**Install the tools for your chosen runtime.**
 
-## Prerequisites
-
-**Use Bash for these commands and install only the runtime for your chosen path.**
-
-- Git if you need to clone the repository, and curl to verify the listener.
-- [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) for running from source.
-- **Or** [Docker](https://docs.docker.com/get-docker/) with a running daemon for running the published image.
-
-If you choose the source path and do not have a checkout, clone the repository. Otherwise, open your existing repository root; the Docker path does not require a checkout.
-
-```bash
-git --version
-git clone https://github.com/microsoft/SimpleL7Proxy.git
-cd SimpleL7Proxy
-```
+- For all three paths: Bash to run the examples and curl to verify the listener.
+- To build with .NET: [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) and Git to clone the repository.
+- To build with Docker: [Docker](https://docs.docker.com/get-docker/) with a running daemon, and Git to clone the repository. The build uses the .NET SDK inside Docker.
+- To run the prebuilt image: Docker with a running daemon.
 
 > [!TIP]
 > If a command is not found, install the corresponding prerequisite before continuing. For Docker daemon connection errors, start Docker and confirm that `docker info` succeeds.
 
-## Run Your Local Source Changes
+## How do I run my code changes or try the published image?
 
-**Run the project from the repository root to build and launch your checkout.**
+**Choose one of three paths; all examples use port `8000`.**
+
+For either build path, open your existing repository root or clone the repository with these commands. To use the prebuilt image, skip to [Run the prebuilt Docker image](#run-the-prebuilt-docker-image).
+
+```bash
+git clone https://github.com/microsoft/SimpleL7Proxy.git
+cd SimpleL7Proxy
+```
+
+### Build and run with .NET
+
+**Use .NET to build and run your checkout directly on your machine.**
 
 Set the listener port before starting the process. Keep this terminal open while you verify it from another terminal.
 
 ```bash
 export Port=8000
-dotnet --version
 dotnet run --project src/SimpleL7Proxy/SimpleL7Proxy.csproj
 ```
+
+Press `Ctrl+C` in this terminal when you want to stop the proxy.
 
 > [!NOTE]
 > If startup reports an address-in-use error, choose an unused `Port` and run the command again. Use that same port for verification.
 
-## Run the Published Container
+### Build and run with Docker
 
-**Use the published image to run a release without building the repository.**
+**Use Docker to build your checkout into a local image, then run that image.**
 
-This image is pinned to release `v2.3.0`; it does not include edits in your local checkout. Use the source path above when testing those edits.
+Run these commands from the repository root. The build context is `src`, which includes the proxy and its shared projects.
+
+```bash
+docker build --file src/SimpleL7Proxy/Dockerfile --tag simplel7proxy:local src
+export Port=8000
+export HOST_PORT=8000
+docker run --rm --env Port="${Port}" --publish "127.0.0.1:${HOST_PORT}:${Port}" simplel7proxy:local
+```
+
+Rebuild the image after editing the source, then rerun the container to try your changes. Press `Ctrl+C` to stop it; `--rm` removes the container after it exits.
+
+> [!TIP]
+> If Docker reports a missing build input, confirm that you are in the repository root and that the build command ends with `src`.
+
+### Run the prebuilt Docker image
+
+**Run release `v2.3.0` using the published container image.**
 
 ```bash
 export Port=8000
@@ -62,51 +75,47 @@ export HOST_PORT=8000
 docker run --rm --env Port="${Port}" --publish "127.0.0.1:${HOST_PORT}:${Port}" publicnvmacr.azurecr.io/simplel7proxy:v2.3.0
 ```
 
-The publish mapping is `HOST_IP:HOST_PORT:CONTAINER_PORT`. Binding to `127.0.0.1` keeps this local example on the host's loopback interface. The container-side port must match `Port`; the host port can differ. Dockerfile `EXPOSE` declarations do not set the proxy's listener port.
+`Port` sets the listener inside the container; `HOST_PORT` selects the port you call from your host. The mapping binds to `127.0.0.1` for local access. To use host port `8080`, set `HOST_PORT=8080` before running the command.
 
-For example, to use host port `8080` while keeping the proxy on container port `8000`:
-
-| Step | Action | Result |
-|---|---|---|
-| 1 | Set `Port=8000` and `HOST_PORT=8080` before running the command | Docker publishes `127.0.0.1:8080:8000` |
-| 2 | Call `http://127.0.0.1:8080/liveness` | Docker sends the request to the proxy listener on container port `8000` |
-| 3 | Call `http://127.0.0.1:8080/readiness` | The response reports readiness separately from listener availability |
+Press `Ctrl+C` in this terminal to stop the proxy. The `--rm` option removes the container after it exits.
 
 > [!TIP]
 > If Docker reports that the host port is already allocated, choose an unused `HOST_PORT` and rerun the container command. Keep `Port` unchanged unless you also want to change the listener inside the container.
 
-## Verify the Listener
+## How do I know it worked?
 
-**Call the probe endpoints from a second terminal using the port reachable from the host.**
+**A `200 OK` response from `/liveness` confirms that the proxy is responding.**
 
-Set `HOST_PORT` again because shell variables from the first terminal are not inherited. For the source path, use your selected `Port`; for Docker, use the published host port.
+In the second terminal, set `HOST_PORT` to the port curl will call. For the .NET path, use your selected `Port`; for either Docker path, use the published host port.
 
 ```bash
 export HOST_PORT=8000
 curl -i "http://127.0.0.1:${HOST_PORT}/liveness"
+curl -i "http://127.0.0.1:${HOST_PORT}/startup"
 curl -i "http://127.0.0.1:${HOST_PORT}/readiness"
 ```
 
 - [ ] `/liveness` returns `200 OK`: the proxy listener responds.
-- [ ] With no active backend, `/readiness` returns `503`: the listener is available, but the proxy is not ready to forward requests.
-- [ ] After backend setup, `/readiness` returns `200 OK`: startup gates and the backend, backpressure, event-pipeline, and blob-queue checks pass. This does not prove that a particular backend request will succeed.
+- [ ] Before backend setup, expect `/readiness` to return `503`: connect a backend as the next step.
+- [ ] After backend setup, `/startup` and `/readiness` return `200 OK`: continue with a backend request to verify forwarding.
+
+For example, if you selected Docker host port `8080`:
+
+| Step | Action | Expected result |
+|---|---|---|
+| 1 | Set `HOST_PORT=8080` in the second terminal | curl uses the published host port |
+| 2 | Call `http://127.0.0.1:8080/liveness` | `200 OK` confirms that the proxy responds |
+| 3 | Call `http://127.0.0.1:8080/readiness` before connecting a backend | `503` identifies backend setup as the next step |
 
 ```mermaid
-flowchart TD
-    A["curl in the second terminal"] --> B{"Chosen runtime"}
-    B -->|Source: selected Port| C["Proxy HTTP listener"]
-    B -->|Docker: published HOST_PORT| D["Loopback mapping to container Port"]
-    D --> C
-    C --> E["/liveness: 200 confirms listener response"]
-    C --> F{"Readiness checks pass?"}
-    F -->|No: for example, no active backend| G["/readiness: 503"]
-    F -->|Yes| H["/readiness: 200"]
+flowchart LR
+    A["curl or health monitor"] -->|GET /liveness| L["Is the proxy responding?<br/>200 OK: listener responds"]
+    A -->|GET /startup| S["Has the proxy reached a ready state?<br/>200 OK: ready<br/>503: waiting or unhealthy"]
+    A -->|GET /readiness| R["Is the proxy ready for traffic now?<br/>200 OK: ready<br/>503: waiting or unhealthy"]
 ```
 
 > [!NOTE]
-> Connection refused means curl did not reach a listener: check the first terminal for startup errors and confirm the selected host port. A readiness `503` is an HTTP response, not a connection failure. Configure a backend if none is active; if one is configured, inspect the readiness response and proxy logs for startup or health failures.
-
-Press `Ctrl+C` in the first terminal to stop the proxy. The Docker command removes the container after it exits.
+> For connection refused, check the first terminal for startup errors and confirm that curl uses the selected host port. For readiness `503`, configure a backend if none is active; otherwise, inspect the readiness response and proxy logs to identify the startup or health check that needs attention.
 
 Next, [connect the local LLM Simulator](../getting-started/connect-llm-simulator.md) or [connect an Azure model endpoint](../getting-started/connect-endpoint.md), then repeat the readiness check.
 
