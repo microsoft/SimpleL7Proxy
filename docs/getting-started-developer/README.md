@@ -180,8 +180,18 @@ flowchart LR
 > [!NOTE]
 > For connection refused, check the first terminal for startup errors and confirm that curl uses the selected host port. For readiness `503`, configure a backend if none is active; otherwise, inspect the readiness response and proxy logs to identify the startup or health check that needs attention.
 
-Next, [connect the local LLM Simulator](../getting-started/connect-llm-simulator.md) or [connect an Azure model endpoint](../getting-started/connect-endpoint.md), then repeat the readiness check.
-
 </details>
+
+## Next steps
+
+**Your proxy is running locally. Next, connect a backend and configure it for your scenario.**
+
+SimpleL7Proxy offers configuration options for backend routing, authentication, request handling, logging, and more. The easiest way to manage these is through the **Companion App**, which saves settings to an **Azure App Configuration** resource that the proxy reads. You can also configure the proxy using environment variables.
+
+This guide covers local startup. Use these guides to continue:
+
+- [Connect a backend](../getting-started/README.md#2-connect), or start with the [local LLM Simulator](../getting-started/connect-llm-simulator.md).
+- [Set up the Companion App](../../src/CompanionApp/readme.md#set-up-companionapp) and [connect it to your App Configuration resource](../../src/CompanionApp/configuration.md#configuration-prerequisites).
+- Explore the [configuration reference](../reference/configuration.md) and [environment variables](../reference/environment-variables.md).
 
 [Back to Contributing](../contributing/README.md)
