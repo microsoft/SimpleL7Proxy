@@ -38,16 +38,12 @@
                 <div class="trend-y-label">Tokens</div>
                 <div class="trend-grid">
                     <div class="trend-y-ticks" aria-hidden="true">@foreach (var tick in Snapshot.TokenAxisTicks) { <span>@tick</span> }</div>
-                    <div class="trend-bars" style="@($"--trend-columns: {Math.Max(1, Snapshot.Trend.Length)}")">
+                    <div class="trend-bars" style="@($"--trend-columns: {Math.Max(1, Snapshot.Trend.Length)}; --trend-grid-steps: {GridSteps(Snapshot.TokenAxisTicks)}")">
                         @foreach (var point in Snapshot.Trend)
                         {
                             <div class="trend-day">
                                 <div class="bar-area">
-                                    @if (Snapshot.UnknownUsageBuckets.Contains(point.Date))
-                                    {
-                                        <span title="Unknown or partial usage">Unknown</span>
-                                    }
-                                    else
+                                    @if (point.InputNet + point.Cached + point.Output > 0)
                                     {
                                     <div class="trend-bar">
                                         <span class="bar-input" style="height: @((point.InputNet / Snapshot.TokenAxisMaximum * 100).ToString(System.Globalization.CultureInfo.InvariantCulture))%"></span>
@@ -55,14 +51,22 @@
                                         <span class="bar-output" style="height: @((point.Output / Snapshot.TokenAxisMaximum * 100).ToString(System.Globalization.CultureInfo.InvariantCulture))%"></span>
                                     </div>
                                     }
+                                    @if (Snapshot.UnknownUsageBuckets.Contains(point.Date))
+                                    {
+                                        <span class="trend-unknown" title="@UnknownUsageTitle(point.Date)">?</span>
+                                    }
                                 </div>
                                 <span class="trend-date">@point.Date</span>
                             </div>
                         }
+                        @if (!string.IsNullOrEmpty(Snapshot.TokenAxisEmptyState))
+                        {
+                            <p class="trend-empty-state">@Snapshot.TokenAxisEmptyState</p>
+                        }
                         <svg class="trend-line" viewBox="0 0 800 160" preserveAspectRatio="none" aria-hidden="true">
-                            @if (Snapshot.ConnectSpendPoints)
+                            @foreach (var segment in SpendPolylines())
                             {
-                                <polyline points="@string.Join(" ", Snapshot.SpendLine.Select(point => $"{point.X},{point.Y}"))" />
+                                <polyline points="@segment" />
                             }
                             @foreach (var point in Snapshot.SpendLine)
                             {
@@ -135,25 +139,29 @@
                 <div class="trend-y-label">Tokens</div>
                 <div class="trend-grid">
                     <div class="trend-y-ticks" aria-hidden="true">@foreach (var tick in Snapshot.TokenAxisTicks) { <span>@tick</span> }</div>
-                    <div class="trend-bars" style="@($"--trend-columns: {Math.Max(1, Snapshot.Trend.Length)}")">
+                    <div class="trend-bars" style="@($"--trend-columns: {Math.Max(1, Snapshot.Trend.Length)}; --trend-grid-steps: {GridSteps(Snapshot.TokenAxisTicks)}")">
                         @foreach (var point in Snapshot.Trend)
                         {
                             <div class="trend-day">
                                 <div class="bar-area">
-                                    @if (Snapshot.UnknownUsageBuckets.Contains(point.Date))
-                                    {
-                                        <span title="Unknown or partial usage">Unknown</span>
-                                    }
-                                    else
+                                    @if (point.InputNet + point.Output > 0)
                                     {
                                     <div class="trend-bar">
                                         <span class="bar-input" style="height: @((point.InputNet / Snapshot.TokenAxisMaximum * 100).ToString(System.Globalization.CultureInfo.InvariantCulture))%"></span>
                                         <span class="bar-output" style="height: @((point.Output / Snapshot.TokenAxisMaximum * 100).ToString(System.Globalization.CultureInfo.InvariantCulture))%"></span>
                                     </div>
                                     }
+                                    @if (Snapshot.UnknownUsageBuckets.Contains(point.Date))
+                                    {
+                                        <span class="trend-unknown" title="@UnknownUsageTitle(point.Date)">?</span>
+                                    }
                                 </div>
                                 <span class="trend-date">@point.Date</span>
                             </div>
+                        }
+                        @if (!string.IsNullOrEmpty(Snapshot.TokenAxisEmptyState))
+                        {
+                            <p class="trend-empty-state">@Snapshot.TokenAxisEmptyState</p>
                         }
                     </div>
                     <div class="trend-right-ticks" aria-hidden="true"></div>
@@ -179,7 +187,7 @@
                     <div class="trend-y-label">Spend (USD)</div>
                     <div class="trend-grid">
                         <div class="trend-y-ticks" aria-hidden="true">@foreach (var tick in Snapshot.SpendAxisTicks) { <span>@tick</span> }</div>
-                        <div class="trend-bars" style="@($"--trend-columns: {Math.Max(1, Snapshot.Trend.Length)}")">
+                        <div class="trend-bars" style="@($"--trend-columns: {Math.Max(1, Snapshot.Trend.Length)}; --trend-grid-steps: {GridSteps(Snapshot.SpendAxisTicks)}")">
                             @foreach (var point in Snapshot.Trend)
                             {
                                 <div class="trend-day">
@@ -191,9 +199,9 @@
                             @if (!Snapshot.SpendLine.IsEmpty)
                             {
                                 <svg class="trend-line" viewBox="0 0 800 160" preserveAspectRatio="none" aria-hidden="true">
-                                    @if (Snapshot.ConnectSpendPoints)
+                                    @foreach (var segment in SpendPolylines())
                                     {
-                                        <polyline points="@string.Join(" ", Snapshot.SpendLine.Select(point => $"{point.X},{point.Y}"))" />
+                                        <polyline points="@segment" />
                                     }
                                     @foreach (var point in Snapshot.SpendLine)
                                     {
@@ -256,6 +264,23 @@
         {
             await OnTabChanged.InvokeAsync(tab);
         }
+    }
+
+    private string UnknownUsageTitle(string bucket) =>
+        Snapshot.UnknownUsageCounts.TryGetValue(bucket, out var counts)
+            ? $"{counts.Unknown} of {counts.Total} outcomes have unknown usage"
+            : "Outcomes in this bucket have unknown usage";
+
+    private static int GridSteps(System.Collections.Immutable.ImmutableArray<string> ticks) =>
+        ticks.Length > 1 ? ticks.Length - 1 : 4;
+
+    private IEnumerable<string> SpendPolylines()
+    {
+        System.Collections.Immutable.ImmutableArray<System.Collections.Immutable.ImmutableArray<(int X, int Y)>> segments =
+            !Snapshot.SpendSegments.IsDefaultOrEmpty ? Snapshot.SpendSegments
+            : Snapshot.ConnectSpendPoints ? [Snapshot.SpendLine] : [];
+        return segments.Where(segment => segment.Length >= 2)
+            .Select(segment => string.Join(" ", segment.Select(point => $"{point.X},{point.Y}")));
     }
 
     private string GetStatusBadgeStyle(string status)

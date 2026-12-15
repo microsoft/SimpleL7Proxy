@@ -23,15 +23,22 @@ public sealed record TokenomicsDashboardSnapshot {
     public ImmutableArray<(string Date, decimal Spend)> SpendTrend { get; init; } = [];
     public double TokenAxisMaximum { get; init; } = 8;
     public ImmutableArray<string> TokenAxisTicks { get; init; } = [];
+    /// <summary>Replaces token ticks when the window has no known token usage to scale.</summary>
+    public string TokenAxisEmptyState { get; init; } = string.Empty;
     public ImmutableArray<string> SpendAxisTicks { get; init; } = [];
     public bool HasPriceData { get; init; }
     public bool HasQuotaData { get; init; }
     public string TrendDescription { get; init; } = string.Empty;
     public ImmutableHashSet<string> UnknownUsageBuckets { get; init; } = [];
+    /// <summary>Per-bucket counts of outcomes with unknown usage and all outcomes, keyed by trend label.</summary>
+    public ImmutableDictionary<string, (int Unknown, int Total)> UnknownUsageCounts { get; init; } =
+        ImmutableDictionary<string, (int Unknown, int Total)>.Empty.WithComparers(StringComparer.Ordinal);
     public bool ConnectSpendPoints { get; init; } = true;
     public string UsageCoverage { get; init; } = string.Empty;
     public ImmutableArray<(string Name, int Requests, string Tokens, string Spend)> Applications { get; init; } = [];
     public ImmutableArray<(int X, int Y)> SpendLine { get; init; } = [];
+    /// <summary>Connected runs of known spend; a run ends at a bucket whose spend is unknown or not yet observable.</summary>
+    public ImmutableArray<ImmutableArray<(int X, int Y)>> SpendSegments { get; init; } = [];
     public string TotalTokens { get; init; } = string.Empty;
     public string ModelDescription { get; init; } = string.Empty;
     public string ModelGradient { get; init; } = string.Empty;

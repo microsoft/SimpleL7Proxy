@@ -284,7 +284,8 @@ public sealed class TokenomicsEventReplay : BackgroundService {
                 Cached: group.Sum(entry => Tokens(entry.Fields, "CachedTokens")),
                 Output: group.Sum(entry => Tokens(entry.Fields, "OutputTokens")),
                 Spend: group.Sum(entry => spend(entry.Fields)),
-                Complete: group.All(entry => HasUsage(entry.Fields)),
+                Outcomes: group.Count(),
+                Unknown: group.Count(entry => !HasUsage(entry.Fields)),
                 Priced: group.All(entry => HasUsage(entry.Fields) && prices.ContainsKey(Model(entry.Fields)))));
         IEnumerable<DateTimeOffset> trendBuckets = period switch {
             TokenomicsPeriod.Hourly => Enumerable.Range(0, 60).Select(index => windowStart!.Value.AddMinutes(index)),
@@ -295,9 +296,19 @@ public sealed class TokenomicsEventReplay : BackgroundService {
         };
         var orderedTrendBuckets = trendBuckets.ToArray();
         string TrendLabel(DateTimeOffset timestamp) => timestamp == DateTimeOffset.MinValue ? "Undated" : BucketLabel(timestamp);
-        var unknownUsageBuckets = orderedTrendBuckets
-            .Where(timestamp => !trendByBucket.GetValueOrDefault(timestamp).Complete)
-            .Select(TrendLabel).ToImmutableHashSet(StringComparer.Ordinal);
+        var unknownUsageCounts = orderedTrendBuckets
+            .Where(timestamp => trendByBucket.GetValueOrDefault(timestamp).Unknown > 0)
+            .ToImmutableDictionary(TrendLabel, timestamp => {
+                var values = trendByBucket.GetValueOrDefault(timestamp);
+                return (values.Unknown, Total: values.Outcomes);
+            }, StringComparer.Ordinal);
+        var unknownUsageBuckets = unknownUsageCounts.Keys.ToImmutableHashSet(StringComparer.Ordinal);
+        // Live retention drops the oldest records, so empty buckets before the oldest retained record are not known zero.
+        var retainedFrom = _options.FileName is null && _received.Count >= LiveRecordLimit
+            ? _received.Select(Timestamp).Min()
+            : null;
+        bool SpendUnavailable(DateTimeOffset timestamp) =>
+            period is not null && (timestamp > anchor || retainedFrom is { } oldest && timestamp < oldest);
         var trend = orderedTrendBuckets.Select(timestamp => {
             var values = trendByBucket.GetValueOrDefault(timestamp);
             return (
@@ -314,22 +325,40 @@ public sealed class TokenomicsEventReplay : BackgroundService {
                 values.Spend);
         })
             .ToImmutableArray();
-        var maximum = Math.Max(1, trend.Select(point => point.InputNet + point.Cached + point.Output).DefaultIfEmpty(0).Max());
+        var knownTokenMaximum = trend.Select(point => point.InputNet + point.Cached + point.Output).DefaultIfEmpty(0).Max();
+        var (maximum, tokenAxisTicks) = CreateTokenAxis(knownTokenMaximum);
+        var tokenAxisEmptyState = !tokenAxisTicks.IsEmpty ? string.Empty
+            : outcomes.Length == 0 ? "No request outcomes in this window"
+            : outcomes.Any(HasUsage) ? "No tokens recorded in this window"
+            : "No known token usage in this window";
         var spendValues = orderedTrendBuckets
             .Select(timestamp => trendByBucket.GetValueOrDefault(timestamp).Spend)
             .ToImmutableArray();
         var spendMaximum = spendValues.DefaultIfEmpty(0m).Max();
-        var spendLine = hasPriceData && spendMaximum > 0m
-            ? spendValues.Select((value, index) => (value, index))
-                .Where(entry => trendByBucket.GetValueOrDefault(orderedTrendBuckets[entry.index]).Priced)
-                .Select(entry => (
-                X: (int)Math.Round((entry.index + 0.5) * 800 / spendValues.Length),
-                Y: 155 - (int)Math.Round((double)(entry.value / spendMaximum) * 150)))
-                .ToImmutableArray()
-            : [];
+        var spendSegments = ImmutableArray.CreateBuilder<ImmutableArray<(int X, int Y)>>();
+        if (hasPriceData && spendMaximum > 0m) {
+            var segment = ImmutableArray.CreateBuilder<(int X, int Y)>();
+            for (var index = 0; index < orderedTrendBuckets.Length; index++) {
+                var values = trendByBucket.GetValueOrDefault(orderedTrendBuckets[index]);
+                decimal? knownSpend = values.Outcomes > 0
+                    ? values.Priced ? values.Spend : null
+                    : SpendUnavailable(orderedTrendBuckets[index]) ? null : 0m;
+                if (knownSpend is { } value) {
+                    segment.Add((
+                        X: (int)Math.Round((index + 0.5) * 800 / orderedTrendBuckets.Length),
+                        Y: 155 - (int)Math.Round((double)(value / spendMaximum) * 150)));
+                } else if (segment.Count > 0) {
+                    spendSegments.Add(segment.ToImmutable());
+                    segment.Clear();
+                }
+            }
+            if (segment.Count > 0) spendSegments.Add(segment.ToImmutable());
+        }
+        var spendLine = spendSegments.SelectMany(segment => segment).ToImmutableArray();
+        var spendAxisIntervals = tokenAxisTicks.Length > 1 ? tokenAxisTicks.Length - 1 : 4;
         var spendAxisTicks = hasPriceData && spendMaximum > 0m
-            ? Enumerable.Range(0, 5)
-                .Select(index => money(spendMaximum * (4 - index) / 4))
+            ? Enumerable.Range(0, spendAxisIntervals + 1)
+                .Select(index => money(spendMaximum * (spendAxisIntervals - index) / spendAxisIntervals))
                 .ToImmutableArray()
             : [];
         var atRiskRequests = decisions
@@ -469,10 +498,14 @@ public sealed class TokenomicsEventReplay : BackgroundService {
                 ("429 Throttles", Number(throttles), "", "!", "red", "")
             ],
             Trend = trend, TokenAxisMaximum = maximum,
-            TokenAxisTicks = Enumerable.Range(0, 5).Select(index => Number(maximum * (4 - index) / 4)).ToImmutableArray(),
+            TokenAxisTicks = tokenAxisTicks,
+            TokenAxisEmptyState = tokenAxisEmptyState,
             SpendTrend = spendTrend,
             UnknownUsageBuckets = unknownUsageBuckets,
-            ConnectSpendPoints = orderedTrendBuckets.All(timestamp => trendByBucket.GetValueOrDefault(timestamp).Priced),
+            UnknownUsageCounts = unknownUsageCounts,
+            ConnectSpendPoints = !orderedTrendBuckets.Any(timestamp =>
+                trendByBucket.GetValueOrDefault(timestamp) is { Outcomes: > 0, Priced: false }),
+            SpendSegments = spendSegments.ToImmutable(),
             UsageCoverage = $"{outcomes.Count(HasUsage)} of {outcomes.Length} outcomes have complete usage; unknown/partial usage is not zero.",
             Applications = outcomes.Where(fields => Application(fields) != null)
                 .GroupBy(fields => Application(fields)!, StringComparer.Ordinal).OrderBy(group => group.Key, StringComparer.Ordinal)
@@ -498,6 +531,33 @@ public sealed class TokenomicsEventReplay : BackgroundService {
             RoutingPrices = prices.ToImmutableDictionary(entry => entry.Key,
                 entry => (entry.Value.Input, entry.Value.CachedInput, entry.Value.Output), StringComparer.OrdinalIgnoreCase),
             Reports = TokenomicsDashboardSnapshot.Empty.Reports
+        };
+    }
+
+    /// <summary>
+    /// Builds a token axis with distinct 1-2-5 steps that covers the known maximum, or no ticks when nothing is known.
+    /// </summary>
+    /// <param name="knownMaximum">Largest known per-bucket token total; unknown usage must not be included.</param>
+    /// <returns>The axis maximum used to scale bars and its tick labels ordered from top to bottom.</returns>
+    public static (double Maximum, ImmutableArray<string> Ticks) CreateTokenAxis(double knownMaximum) {
+        if (!double.IsFinite(knownMaximum) || knownMaximum <= 0) return (1, []);
+        var magnitude = Math.Pow(10, Math.Floor(Math.Log10(knownMaximum / 4)));
+        var step = new[] { 1d, 2d, 5d, 10d }.Select(multiplier => multiplier * magnitude).First(candidate => candidate * 4 >= knownMaximum);
+        step = Math.Max(1, step);
+        var steps = (int)Math.Ceiling(knownMaximum / step);
+        var ticks = Enumerable.Range(0, steps + 1)
+            .Select(index => FormatTokenTick((steps - index) * step))
+            .ToImmutableArray();
+        return (steps * step, ticks);
+    }
+
+    private static string FormatTokenTick(double value) {
+        var culture = CultureInfo.InvariantCulture;
+        return value switch {
+            >= 1_000_000_000 => (value / 1_000_000_000).ToString("0.#", culture) + "B",
+            >= 1_000_000 => (value / 1_000_000).ToString("0.#", culture) + "M",
+            >= 1_000 => (value / 1_000).ToString("0.#", culture) + "K",
+            _ => value.ToString("0", culture)
         };
     }
 }
