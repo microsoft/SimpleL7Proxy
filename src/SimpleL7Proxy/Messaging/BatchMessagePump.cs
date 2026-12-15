@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Microsoft.Extensions.Logging;
 
 namespace SimpleL7Proxy.Messaging;
 
@@ -9,6 +10,8 @@ internal sealed class BatchMessagePumpOptions
     public TimeSpan FlushInterval { get; init; } = TimeSpan.FromMilliseconds(500);
     public int WaitThreshold { get; init; } = int.MaxValue;
     public TimeSpan ShutdownDrainTimeout { get; init; } = TimeSpan.FromSeconds(30);
+    // Only transports opting into persistent recovery use the retry loop.
+    public ILogger? RecoveryLogger { get; init; }
 }
 
 internal sealed class BatchMessagePump<TBatch, TItem> : IDisposable
@@ -28,6 +31,7 @@ internal sealed class BatchMessagePump<TBatch, TItem> : IDisposable
     private Task? _writerTask;
     private TBatch? _batch;
     private volatile bool _isRunning;
+    private volatile bool _isRecovering;
     private volatile bool _isShuttingDown;
     private volatile bool _beginShutdown;
     private int _entryCount;
@@ -57,6 +61,7 @@ internal sealed class BatchMessagePump<TBatch, TItem> : IDisposable
     public int FlushedLastMinute => Volatile.Read(ref _flushedLastMinute);
 
     public bool IsRunning => _isRunning;
+    public bool IsRecovering => _isRecovering;
 
     public bool IsShuttingDown => _isShuttingDown;
 
@@ -85,7 +90,7 @@ internal sealed class BatchMessagePump<TBatch, TItem> : IDisposable
         _queue.Enqueue(item);
     }
 
-    public async Task StartAsync(CancellationToken cancellationToken)
+    public async Task StartAsync(CancellationToken cancellationToken, CancellationToken startupDeadline = default)
     {
         if (_isRunning)
         {
@@ -100,7 +105,16 @@ internal sealed class BatchMessagePump<TBatch, TItem> : IDisposable
                 return;
             }
 
-            _batch = await _recoverBatchAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                _batch = await _recoverBatchAsync(startupDeadline.CanBeCanceled ? startupDeadline : cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (_options.RecoveryLogger is not null && !cancellationToken.IsCancellationRequested)
+            {
+                // The startup deadline bounds host startup, not the lifetime of a configured exporter.
+                _isRecovering = true;
+                _options.RecoveryLogger.LogWarning("Initial batch unavailable ({ErrorType}); writer will retry.", ex.GetType().Name);
+            }
             _isRunning = true;
             _writerTask = Task.Run(() => RunAsync(_cancellationTokenSource.Token), _cancellationTokenSource.Token);
         }
@@ -118,6 +132,14 @@ internal sealed class BatchMessagePump<TBatch, TItem> : IDisposable
         }
 
         _isShuttingDown = true;
+
+        if (_options.RecoveryLogger is not null)
+        {
+            _beginShutdown = true;
+            _cancellationTokenSource.CancelAfter(_options.ShutdownDrainTimeout);
+            await _writerTask.ConfigureAwait(false);
+            return;
+        }
 
         var drainDeadline = DateTime.UtcNow.Add(_options.ShutdownDrainTimeout);
         while (_isRunning && Count > 0 && DateTime.UtcNow < drainDeadline)
@@ -141,21 +163,36 @@ internal sealed class BatchMessagePump<TBatch, TItem> : IDisposable
         {
             while (!lifetimeToken.IsCancellationRequested)
             {
-                HarvestCompletedSends(pendingTasks);
+                await HarvestCompletedSendsAsync(pendingTasks, lifetimeToken).ConfigureAwait(false);
+                if (_options.RecoveryLogger is not null && _isShuttingDown && Count == 0 && pendingItems.Count == 0)
+                {
+                    if (pendingTasks.Count == 0) break;
+                    await Task.WhenAny(pendingTasks.Select(p => p.Task)).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (_batch is null && _options.RecoveryLogger is not null)
+                {
+                    _batch = await RetryAsync("open", _recoverBatchAsync, lifetimeToken).ConfigureAwait(false);
+                }
                 FillCurrentBatch(_options.MaxBatchItems, pendingItems);
 
                 var currentBatch = _batch;
                 if (currentBatch is not null)
                 {
                     var batchCount = _transport.GetCount(currentBatch);
-                    if (ShouldFlush(batchCount, DateTime.UtcNow - lastSendTime))
+                    if (ShouldFlush(batchCount, DateTime.UtcNow - lastSendTime) ||
+                        (_options.RecoveryLogger is not null && _isShuttingDown && batchCount > 0))
                     {
-                        var (success, newItems) = await FlushBatchAsync(pendingTasks, pendingItems).ConfigureAwait(false);
-                        pendingItems = newItems;
+                        var success = DispatchBatch(pendingTasks, ref pendingItems, lifetimeToken);
                         lastSendTime = DateTime.UtcNow;
+                        if (_options.RecoveryLogger is not null && _isShuttingDown && Count == 0)
+                        {
+                            continue;
+                        }
+                        _batch = await NextBatchAsync(success, lifetimeToken).ConfigureAwait(false);
                         if (!success)
                         {
-                            _batch = await _recoverBatchAsync(CancellationToken.None).ConfigureAwait(false);
                             continue;
                         }
                     }
@@ -174,13 +211,60 @@ internal sealed class BatchMessagePump<TBatch, TItem> : IDisposable
                 }
             }
         }
-        catch (TaskCanceledException)
+        catch (OperationCanceledException ex) when (lifetimeToken.IsCancellationRequested ||
+            (_options.RecoveryLogger is null && ex is TaskCanceledException))
         {
+        }
+        catch (Exception ex) when (_options.RecoveryLogger is not null)
+        {
+            _options.RecoveryLogger.LogError("Batch writer stopped unexpectedly ({ErrorType}).", ex.GetType().Name);
+            throw;
         }
         finally
         {
-            await DrainAndCloseAsync(pendingTasks, pendingItems).ConfigureAwait(false);
-            _isRunning = false;
+            try
+            {
+                if (_options.RecoveryLogger is null)
+                {
+                    await DrainAndCloseAsync(pendingTasks, pendingItems).ConfigureAwait(false);
+                }
+                else
+                {
+                    ReEnqueueItems(pendingItems);
+                    foreach (var (task, items, count, batch) in pendingTasks)
+                    {
+                        try
+                        {
+                            await task.ConfigureAwait(false);
+                            UpdateFlushMetrics(count);
+                        }
+                        catch
+                        {
+                            ReEnqueueItems(items);
+                        }
+                        finally
+                        {
+                            _transport.DisposeBatch(batch);
+                        }
+                    }
+                    if (_batch is not null) _transport.DisposeBatch(_batch);
+                    try
+                    {
+                        await _transport.CloseAsync(lifetimeToken).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException || !lifetimeToken.IsCancellationRequested)
+                    {
+                        _options.RecoveryLogger.LogWarning("Transport close failed ({ErrorType}).", ex.GetType().Name);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (lifetimeToken.IsCancellationRequested)
+            {
+            }
+            finally
+            {
+                _isRunning = false;
+            }
         }
     }
 
@@ -190,18 +274,14 @@ internal sealed class BatchMessagePump<TBatch, TItem> : IDisposable
     {
         while (true)
         {
-            HarvestCompletedSends(pendingTasks);
+            await HarvestCompletedSendsAsync(pendingTasks, CancellationToken.None).ConfigureAwait(false);
             FillCurrentBatch(_options.MaxBatchItems, pendingItems);
 
             var currentBatch = _batch;
             if (currentBatch is not null && _transport.GetCount(currentBatch) > 0)
             {
-                var (success, newItems) = await FlushBatchAsync(pendingTasks, pendingItems).ConfigureAwait(false);
-                pendingItems = newItems;
-                if (!success)
-                {
-                    _batch = await _recoverBatchAsync(CancellationToken.None).ConfigureAwait(false);
-                }
+                var success = DispatchBatch(pendingTasks, ref pendingItems, CancellationToken.None);
+                _batch = await NextBatchAsync(success, CancellationToken.None).ConfigureAwait(false);
             }
             else if (pendingTasks.Count > 0)
             {
@@ -244,13 +324,13 @@ internal sealed class BatchMessagePump<TBatch, TItem> : IDisposable
         }
     }
 
-    private async Task<(bool Success, List<TItem> NewPendingItems)> FlushBatchAsync(
+    private bool DispatchBatch(
         List<(Task Task, List<TItem> Items, int Count, TBatch Batch)> pendingTasks,
-        List<TItem> pendingItems)
+        ref List<TItem> pendingItems, CancellationToken token)
     {
         if (_batch is not { } sentBatch)
         {
-            return (true, pendingItems);
+            return true;
         }
 
         var flushedCount = _transport.GetCount(sentBatch);
@@ -258,21 +338,63 @@ internal sealed class BatchMessagePump<TBatch, TItem> : IDisposable
 
         try
         {
-            var sendTask = _transport.SendAsync(_destination, sentBatch, CancellationToken.None);
+            var sendTask = _transport.SendAsync(_destination, sentBatch, _options.RecoveryLogger is null ? CancellationToken.None : token);
             pendingTasks.Add((sendTask, pendingItems, flushedCount, sentBatch));
+        }
+        catch (Exception ex) when (_options.RecoveryLogger is not null)
+        {
+            pendingTasks.Add((Task.FromException(ex), pendingItems, flushedCount, sentBatch));
         }
         catch
         {
             _transport.DisposeBatch(sentBatch);
             ReEnqueueItems(pendingItems);
-            return (false, new List<TItem>());
+            pendingItems = [];
+            return false;
         }
 
-        _batch = await _createBatchAsync(CancellationToken.None).ConfigureAwait(false);
-        return (true, new List<TItem>());
+        // Transfer ownership before allocating the next batch; a failed create must not replay a successful send.
+        pendingItems = [];
+        return true;
     }
 
-    private void HarvestCompletedSends(List<(Task Task, List<TItem> Items, int Count, TBatch Batch)> pendingTasks)
+    private ValueTask<TBatch> NextBatchAsync(bool dispatched, CancellationToken token) =>
+        _options.RecoveryLogger is not null ? RetryAsync("create", _createBatchAsync, token) :
+        dispatched ? _createBatchAsync(CancellationToken.None) : _recoverBatchAsync(CancellationToken.None);
+
+    private async ValueTask<T> RetryAsync<T>(string operation, Func<CancellationToken, ValueTask<T>> action,
+        CancellationToken token, Exception? failure = null)
+    {
+        var delay = TimeSpan.FromMilliseconds(500);
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            if (failure is not null)
+            {
+                _isRecovering = true;
+                _options.RecoveryLogger!.LogWarning("Batch {Operation} failed ({ErrorType}); retry delay {DelayMs} ms.",
+                    operation, failure.GetType().Name, delay.TotalMilliseconds);
+                await Task.Delay(delay, token).ConfigureAwait(false);
+                delay = TimeSpan.FromMilliseconds(Math.Min(8000, delay.TotalMilliseconds * 2));
+            }
+            try
+            {
+                var result = await action(token).ConfigureAwait(false);
+                if (_isRecovering)
+                    _options.RecoveryLogger!.LogInformation("Batch {Operation} recovered.", operation);
+                _isRecovering = false;
+                return result;
+            }
+            catch (Exception ex)
+            {
+                token.ThrowIfCancellationRequested();
+                failure = ex;
+            }
+        }
+    }
+
+    private async ValueTask HarvestCompletedSendsAsync(List<(Task Task, List<TItem> Items, int Count, TBatch Batch)> pendingTasks,
+        CancellationToken token)
     {
         for (int i = pendingTasks.Count - 1; i >= 0; i--)
         {
@@ -283,14 +405,33 @@ internal sealed class BatchMessagePump<TBatch, TItem> : IDisposable
             }
 
             pendingTasks.RemoveAt(i);
-            _transport.DisposeBatch(batch);
-            if (task.IsCompletedSuccessfully)
+            try
             {
+                if (!task.IsCompletedSuccessfully)
+                {
+                    var failure = task.Exception?.GetBaseException() ?? new OperationCanceledException();
+                    if (_options.RecoveryLogger is null)
+                    {
+                        ReEnqueueItems(items);
+                        continue;
+                    }
+                    // Retry the same batch before dequeuing more events, so the existing backlog signal remains effective.
+                    await RetryAsync("send", async ct =>
+                    {
+                        await _transport.SendAsync(_destination, batch, ct).ConfigureAwait(false);
+                        return true;
+                    }, token, failure).ConfigureAwait(false);
+                }
                 UpdateFlushMetrics(count);
             }
-            else
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
                 ReEnqueueItems(items);
+                throw;
+            }
+            finally
+            {
+                _transport.DisposeBatch(batch);
             }
         }
     }

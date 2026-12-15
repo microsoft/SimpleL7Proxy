@@ -59,6 +59,7 @@ Check:
 - `Undrained` versus `EVENTHUB_MAX_UNDRAINED_EVENTS`.
 - `Blob Queue` versus `AsyncBlobMaxQueue`.
 - Event-client health and recent drain activity.
+- A configured Event Hub writer retries failed batch creation and sends without restarting the replica. Runtime retry warnings contain the operation, error type, and delay (500 ms, doubling to a maximum of 8 s), not event payloads. Readiness recovers when the operation succeeds, the backlog falls within the existing limit, and the other readiness checks pass.
 - Active and configured backend hosts, probe status, authentication, DNS, and circuit logs.
 
 Startup failure is not limited to waiting for the first backend poll. Any incomplete readiness participant or failed aggregate check can keep `/startup` at `503`.
