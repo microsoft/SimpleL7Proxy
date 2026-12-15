@@ -193,3 +193,6 @@ public sealed record PathCount(string Path, int Count);
 
 /// <summary>A user and their request count.</summary>
 public sealed record UserCount(string User, int Count);
+
+/// <summary>A validated workload application and its request count, distinct from a user.</summary>
+public sealed record ApplicationCount(string Application, int Count);

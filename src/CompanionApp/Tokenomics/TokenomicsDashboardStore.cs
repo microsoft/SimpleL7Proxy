@@ -27,6 +27,10 @@ public sealed record TokenomicsDashboardSnapshot {
     public bool HasPriceData { get; init; }
     public bool HasQuotaData { get; init; }
     public string TrendDescription { get; init; } = string.Empty;
+    public ImmutableHashSet<string> UnknownUsageBuckets { get; init; } = [];
+    public bool ConnectSpendPoints { get; init; } = true;
+    public string UsageCoverage { get; init; } = string.Empty;
+    public ImmutableArray<(string Name, int Requests, string Tokens, string Spend)> Applications { get; init; } = [];
     public ImmutableArray<(int X, int Y)> SpendLine { get; init; } = [];
     public string TotalTokens { get; init; } = string.Empty;
     public string ModelDescription { get; init; } = string.Empty;

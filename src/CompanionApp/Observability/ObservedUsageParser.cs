@@ -11,6 +11,12 @@ public static class ObservedUsageParser
     /// <summary>Reads nonnegative usage scalars, keeps maximum duplicate values, and derives a missing token total.</summary>
     public static ImmutableDictionary<string, long> Parse(MultiRequestStatusItem item)
     {
+        var final = item.Phases?.Final;
+        if (final?.Any(field => (field.Key.Equals("UsageAvailable", StringComparison.OrdinalIgnoreCase) ||
+            field.Key.Equals("Usage.Available", StringComparison.OrdinalIgnoreCase)) &&
+            bool.TryParse(field.Value, out var available) && !available) == true)
+            return ImmutableDictionary<string, long>.Empty.WithComparers(StringComparer.OrdinalIgnoreCase);
+
         var metrics = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
 
         static string NormalizeUsageMetricKey(string rawKey)

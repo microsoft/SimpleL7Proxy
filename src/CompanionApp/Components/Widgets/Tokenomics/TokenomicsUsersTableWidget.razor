@@ -27,6 +27,22 @@
     </div>
 </article>
 
+<article class="tokenomics-card">
+    <h3>Applications</h3>
+    <p>Validated workload identities, not users. @Snapshot.UsageCoverage</p>
+    <div class="users-table-wrap">
+        <table class="users-table">
+            <thead><tr><th>Application</th><th>Requests</th><th>Tokens</th><th>Spend (USD)</th></tr></thead>
+            <tbody>
+                @foreach (var application in Snapshot.Applications)
+                {
+                    <tr><td>@application.Name</td><td>@application.Requests</td><td>@application.Tokens</td><td>@application.Spend</td></tr>
+                }
+            </tbody>
+        </table>
+    </div>
+</article>
+
 @code {
     [Parameter]
     public TokenomicsDashboardSnapshot Snapshot { get; set; } = new();

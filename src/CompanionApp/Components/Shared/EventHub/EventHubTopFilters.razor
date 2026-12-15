@@ -31,6 +31,20 @@
         </div>
     }
 
+    @if (ApplicationOptions.Count > 1)
+    {
+        <div class="eventhub-top-filter-field">
+            <select class="form-select form-select-sm eventhub-top-filter-select"
+                    aria-label="Application" value="@SelectedApplication"
+                    @onchange="args => SelectedApplicationChanged.InvokeAsync(args.Value?.ToString() ?? string.Empty)">
+                @foreach (var option in ApplicationOptions)
+                {
+                    <option value="@option">@option</option>
+                }
+            </select>
+        </div>
+    }
+
     @if (ShowModelFilter)
     {
         <div class="eventhub-top-filter-field">
@@ -122,6 +136,15 @@
 
     [Parameter]
     public EventCallback<string> SelectedUserChanged { get; set; }
+
+    [Parameter]
+    public IReadOnlyList<string> ApplicationOptions { get; set; } = Array.Empty<string>();
+
+    [Parameter]
+    public string SelectedApplication { get; set; } = "All applications";
+
+    [Parameter]
+    public EventCallback<string> SelectedApplicationChanged { get; set; }
 
     [Parameter]
     public IReadOnlyList<string> ModelOptions { get; set; } = Array.Empty<string>();

@@ -49,6 +49,9 @@
                                         UserOptions="@UserFilterOptions"
                                         SelectedUser="@SelectedUserFilter"
                                         SelectedUserChanged="OnUserUiChanged"
+                                        ApplicationOptions="@ApplicationFilterOptions"
+                                        SelectedApplication="@_selectedApplicationFilter"
+                                        SelectedApplicationChanged="OnApplicationUiChanged"
                                         ShowModelFilter="@_snapshot.HasModelInfo"
                                         ModelOptions="@ModelFilterOptions"
                                         SelectedModel="@SelectedModelFilter"
@@ -79,6 +82,9 @@
                                     UserOptions="@UserFilterOptions"
                                     SelectedUser="@SelectedUserFilter"
                                     SelectedUserChanged="OnUserUiChanged"
+                                    ApplicationOptions="@ApplicationFilterOptions"
+                                    SelectedApplication="@_selectedApplicationFilter"
+                                    SelectedApplicationChanged="OnApplicationUiChanged"
                                     ShowModelFilter="@_snapshot.HasModelInfo"
                                     ModelOptions="@ModelFilterOptions"
                                     SelectedModel="@SelectedModelFilter"
@@ -362,7 +368,7 @@
             <div class="card shadow-sm eventhub-card eventhub-paths-card eventhub-users-card">
                 <div class="@GetHeaderCssClass(UsersHeaderTone)">
                     <div class="d-flex flex-wrap align-items-center gap-2 pe-3">
-                        <span class="fw-semibold">Users</span>
+                        <span class="fw-semibold">Users and Applications</span>
                         <span class="text-white-50 small">success vs failed</span>
                         @if (!string.IsNullOrWhiteSpace(UsersHeaderReason))
                         {
@@ -372,6 +378,8 @@
                 </div>
                 <div class="card-body eventhub-card-body">
                     @groupsTemplate((SuccessfulUsersLabeled, FailedUsersLabeled, "No successful users yet.", "No failed users yet."))
+                    <h3 class="h6 mt-3">Applications</h3>
+                    @groupsTemplate((SuccessfulApplicationsLabeled, FailedApplicationsLabeled, "No successful applications yet.", "No failed applications yet."))
                 </div>
             </div>
 
@@ -380,7 +388,7 @@
             <div class="card shadow-sm eventhub-card eventhub-paths-users-tabbed">
                 <div class="@GetHeaderCssClass(_pathsUsersTab == "users" ? UsersHeaderTone : PathsHeaderTone)">
                     <div class="d-flex flex-wrap align-items-center gap-2 pe-3">
-                        <span class="fw-semibold">Paths &amp; Users</span>
+                        <span class="fw-semibold">Paths, Users &amp; Applications</span>
                         <span class="text-white-50 small">success vs failed</span>
                         @{
                             var tabbedHeaderReason = _pathsUsersTab == "users" ? UsersHeaderReason : PathsHeaderReason;
@@ -391,6 +399,11 @@
                         }
                     </div>
                     <div class="eventhub-paths-users-tabs" role="tablist" aria-label="Paths and users">
+                        <button type="button" class="eventhub-tab-button @(_pathsUsersTab == "applications" ? "active" : string.Empty)"
+                                role="tab" aria-selected="@(_pathsUsersTab == "applications" ? "true" : "false")"
+                                @onclick='() => SelectPathsUsersTab("applications")'>
+                            Applications
+                        </button>
                         <button type="button"
                                 class="eventhub-tab-button @(_pathsUsersTab == "paths" ? "active" : string.Empty)"
                                 role="tab"
@@ -408,7 +421,11 @@
                     </div>
                 </div>
                 <div class="card-body eventhub-card-body">
-                    @if (_pathsUsersTab == "users")
+                    @if (_pathsUsersTab == "applications")
+                    {
+                        @groupsTemplate((SuccessfulApplicationsLabeled, FailedApplicationsLabeled, "No successful applications yet.", "No failed applications yet."))
+                    }
+                    else if (_pathsUsersTab == "users")
                     {
                         @groupsTemplate((SuccessfulUsersLabeled, FailedUsersLabeled, "No successful users yet.", "No failed users yet."))
                     }
@@ -2009,6 +2026,12 @@
     private IReadOnlyList<BackendHealthSnapshot> Backends => _snapshot.Backends;
     private IReadOnlyList<string> EnvironmentFilterOptions => _requestProjection?.EnvironmentFilterOptions ?? Array.Empty<string>();
     private IReadOnlyList<string> UserFilterOptions => _requestProjection?.UserFilterOptions ?? Array.Empty<string>();
+    private string _selectedApplicationFilter = "All applications";
+    private IReadOnlyList<string> ApplicationFilterOptions => _requestProjection?.ApplicationFilterOptions ?? Array.Empty<string>();
+    private IReadOnlyList<LabeledCount> SuccessfulApplicationsLabeled => _requestProjection?.SuccessfulApplications
+        .Select(app => new LabeledCount(app.Application, app.Count)).ToArray() ?? Array.Empty<LabeledCount>();
+    private IReadOnlyList<LabeledCount> FailedApplicationsLabeled => _requestProjection?.FailedApplications
+        .Select(app => new LabeledCount(app.Application, app.Count)).ToArray() ?? Array.Empty<LabeledCount>();
     private IReadOnlyList<string> ModelFilterOptions => _requestProjection?.ModelFilterOptions ?? Array.Empty<string>();
 
     private IReadOnlyList<ChatHistoryEntry> ScopeHistoryEntries => _scopeHistoryEntries;
@@ -2047,6 +2070,13 @@
     private Task OnUserUiChanged(string value)
     {
         SelectedUserFilter = string.IsNullOrWhiteSpace(value) ? "All users" : value;
+        RefreshProjection();
+        return Task.CompletedTask;
+    }
+
+    private Task OnApplicationUiChanged(string value)
+    {
+        _selectedApplicationFilter = string.IsNullOrWhiteSpace(value) ? "All applications" : value;
         RefreshProjection();
         return Task.CompletedTask;
     }
@@ -2163,7 +2193,7 @@
         }
 
         _requestProjection = ObservabilityProjectionCache.For(_publication)
-            .GetRequests(EffectiveScopeId, SelectedEnvironmentFilter, SelectedUserFilter, SelectedModelFilter);
+            .GetRequests(EffectiveScopeId, SelectedEnvironmentFilter, SelectedUserFilter, SelectedModelFilter, _selectedApplicationFilter);
         _historyItems = _circuitView!.SelectRows(_requestProjection.HistoryItems);
         _proxyMetricGroups = _publication.GetActiveGroups(EffectiveScopeId);
         _statTiles = BuildStatTiles();

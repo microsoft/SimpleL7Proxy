@@ -181,7 +181,7 @@ Endpoints are derived **only** from the backend target inside `backendLog` (`Usi
 **Tile CSS:** `down` if failure-rate ≥ 50%; `degraded` if > 0%; else `healthy`.
 
 ### F.7 Paths card (Success vs Failed)
-Only final `S7P-ProxyRequest`/`S7P-ProxyRequestExpired`. Success = status in [200,400). Path from `Path:` field, else request-line first token, else `/`. Grouped by path, counted, ordered by count desc then path, **top 10** each side.
+Only final `S7P-ProxyRequest`/`S7P-ProxyRequestExpired`. Success = status in [200,400). Path from `Path:` field, else request-line first token, else the `MatchedRoute:` label (metadata-only enqueue phases carry no raw path), else `/`. Route labels group Paths only and never alter endpoint URLs. Grouped by path, counted, ordered by count desc then path, **top 10** each side.
 
 ### F.8 Users card (Success vs Failed)
 Same event filter and success rule as Paths. Key = `UserID` (else `(unknown)`). Ordered by count desc then user, **top 10** each side.

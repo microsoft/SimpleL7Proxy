@@ -206,7 +206,11 @@ public sealed class TokenomicsEventReplay : BackgroundService {
         string Identity(IReadOnlyDictionary<string, string> fields, string key) =>
             string.IsNullOrWhiteSpace(fields.GetValueOrDefault(key)) ? "(unknown)" : fields[key];
         string Model(IReadOnlyDictionary<string, string> fields) =>
-            !string.IsNullOrWhiteSpace(fields.GetValueOrDefault("EffectiveModel")) ? fields["EffectiveModel"] : Identity(fields, "RequestedModel");
+            !string.IsNullOrWhiteSpace(fields.GetValueOrDefault("EffectiveModel")) ? fields["EffectiveModel"]
+                : !string.IsNullOrWhiteSpace(fields.GetValueOrDefault("Model")) ? fields["Model"] : Identity(fields, "RequestedModel");
+        bool HasUsage(IReadOnlyDictionary<string, string> fields) => TokenomicsReplayOptions.HasCompleteUsage(fields);
+        string? Application(IReadOnlyDictionary<string, string> fields) =>
+            Guid.TryParse(fields.GetValueOrDefault("ValidatedCallerAppId"), out var app) && app != Guid.Empty ? app.ToString("D") : null;
         string Number(double value) => value.ToString("N0", culture);
         DateTimeOffset? Timestamp(IReadOnlyDictionary<string, string> fields) =>
             DateTimeOffset.TryParse(fields.GetValueOrDefault("TimestampUtc"), culture,
@@ -231,7 +235,7 @@ public sealed class TokenomicsEventReplay : BackgroundService {
         };
         var outcomes = summaries.Where(fields => fields["RecordKind"] == "RequestOutcome")
             .GroupBy(fields => fields["MID"], StringComparer.Ordinal).Select(group => group.Last()).ToArray();
-        var hasQuotaData = outcomes.Any(fields => quotaLimit(fields) is > 0);
+        var hasQuotaData = outcomes.Any(fields => HasUsage(fields) && quotaLimit(fields) is > 0);
         var outcomesByModel = outcomes.ToLookup(Model, StringComparer.Ordinal);
         var outcomesByUser = outcomes.ToLookup(fields => (Name: Identity(fields, "UserId"), Tenant: Identity(fields, "Workload")));
         var decisions = summaries.Where(fields => fields["RecordKind"] == "PolicyDecision")
@@ -240,10 +244,10 @@ public sealed class TokenomicsEventReplay : BackgroundService {
         var policyActions = decisions.Where(fields =>
             !string.Equals(fields["PolicyAction"], "Bypass", StringComparison.OrdinalIgnoreCase)
             && !string.Equals(fields["PolicyAction"], "None", StringComparison.OrdinalIgnoreCase)).ToArray();
-        double Tokens(IReadOnlyDictionary<string, string> fields, string key) => TokenomicsReplayOptions.GetTokens(fields, key);
+        double Tokens(IReadOnlyDictionary<string, string> fields, string key) => HasUsage(fields) ? TokenomicsReplayOptions.GetTokens(fields, key) : 0;
         double Total(IReadOnlyDictionary<string, string> fields) => Tokens(fields, "InputTokens") + Tokens(fields, "OutputTokens");
         Func<IReadOnlyDictionary<string, string>, decimal> spend = fields => {
-            if (!prices.TryGetValue(Model(fields), out var pricing)) return 0m;
+            if (!HasUsage(fields) || !prices.TryGetValue(Model(fields), out var pricing)) return 0m;
             var input = TokenomicsReplayOptions.GetTokens(fields, "InputTokens");
             var cached = TokenomicsReplayOptions.GetTokens(fields, "CachedTokens");
             var output = TokenomicsReplayOptions.GetTokens(fields, "OutputTokens");
@@ -258,6 +262,17 @@ public sealed class TokenomicsEventReplay : BackgroundService {
                 : "$" + value.ToString("N2", culture);
         var total = outcomes.Sum(Total);
         var totalSpend = outcomes.Sum(spend);
+        string CountLabel(IEnumerable<ImmutableDictionary<string, string>> records, double value) {
+            var group = records.ToArray();
+            return group.Length == 0 ? "0" : !group.Any(HasUsage) ? "Unknown"
+                : Number(value) + (group.All(HasUsage) ? "" : " (partial)");
+        }
+        string SpendLabel(IEnumerable<ImmutableDictionary<string, string>> records, decimal value) {
+            var group = records.ToArray();
+            bool Priced(ImmutableDictionary<string, string> fields) => HasUsage(fields) && prices.ContainsKey(Model(fields));
+            return !group.Any(Priced) ? "Unavailable"
+                : money(value) + (group.All(Priced) ? "" : " (partial)");
+        }
         var requests = summaries.Select(fields => fields["MID"]).Distinct(StringComparer.Ordinal).Count();
         var throttles = outcomes.Where(fields => TokenomicsReplayOptions.GetStatus(fields) == 429).Select(fields => fields["MID"])
             .Concat(decisions.Where(fields => fields.GetValueOrDefault("LocalStatusCode") == "429" || fields["PolicyAction"] == "Throttle")
@@ -268,7 +283,9 @@ public sealed class TokenomicsEventReplay : BackgroundService {
                 InputNet: group.Sum(entry => Tokens(entry.Fields, "InputTokens") - Tokens(entry.Fields, "CachedTokens")),
                 Cached: group.Sum(entry => Tokens(entry.Fields, "CachedTokens")),
                 Output: group.Sum(entry => Tokens(entry.Fields, "OutputTokens")),
-                Spend: group.Sum(entry => spend(entry.Fields))));
+                Spend: group.Sum(entry => spend(entry.Fields)),
+                Complete: group.All(entry => HasUsage(entry.Fields)),
+                Priced: group.All(entry => HasUsage(entry.Fields) && prices.ContainsKey(Model(entry.Fields)))));
         IEnumerable<DateTimeOffset> trendBuckets = period switch {
             TokenomicsPeriod.Hourly => Enumerable.Range(0, 60).Select(index => windowStart!.Value.AddMinutes(index)),
             TokenomicsPeriod.Daily => Enumerable.Range(0, 24).Select(index => windowStart!.Value.AddHours(index)),
@@ -277,6 +294,10 @@ public sealed class TokenomicsEventReplay : BackgroundService {
             _ => trendByBucket.Keys.OrderBy(timestamp => timestamp)
         };
         var orderedTrendBuckets = trendBuckets.ToArray();
+        string TrendLabel(DateTimeOffset timestamp) => timestamp == DateTimeOffset.MinValue ? "Undated" : BucketLabel(timestamp);
+        var unknownUsageBuckets = orderedTrendBuckets
+            .Where(timestamp => !trendByBucket.GetValueOrDefault(timestamp).Complete)
+            .Select(TrendLabel).ToImmutableHashSet(StringComparer.Ordinal);
         var trend = orderedTrendBuckets.Select(timestamp => {
             var values = trendByBucket.GetValueOrDefault(timestamp);
             return (
@@ -286,7 +307,7 @@ public sealed class TokenomicsEventReplay : BackgroundService {
                 values.Output);
         })
             .ToImmutableArray();
-        var spendTrend = orderedTrendBuckets.Select(timestamp => {
+        var spendTrend = orderedTrendBuckets.Where(timestamp => trendByBucket.GetValueOrDefault(timestamp).Priced).Select(timestamp => {
             var values = trendByBucket.GetValueOrDefault(timestamp);
             return (
                 Date: timestamp == DateTimeOffset.MinValue ? "Undated" : BucketLabel(timestamp),
@@ -299,9 +320,11 @@ public sealed class TokenomicsEventReplay : BackgroundService {
             .ToImmutableArray();
         var spendMaximum = spendValues.DefaultIfEmpty(0m).Max();
         var spendLine = hasPriceData && spendMaximum > 0m
-            ? spendValues.Select((value, index) => (
-                X: (int)Math.Round((index + 0.5) * 800 / spendValues.Length),
-                Y: 155 - (int)Math.Round((double)(value / spendMaximum) * 150)))
+            ? spendValues.Select((value, index) => (value, index))
+                .Where(entry => trendByBucket.GetValueOrDefault(orderedTrendBuckets[entry.index]).Priced)
+                .Select(entry => (
+                X: (int)Math.Round((entry.index + 0.5) * 800 / spendValues.Length),
+                Y: 155 - (int)Math.Round((double)(entry.value / spendMaximum) * 150)))
                 .ToImmutableArray()
             : [];
         var spendAxisTicks = hasPriceData && spendMaximum > 0m
@@ -341,7 +364,7 @@ public sealed class TokenomicsEventReplay : BackgroundService {
         string[] modelColors = ["model-blue", "model-cyan", "model-green", "model-purple", "model-orange", "model-gray"];
         string[] barColors = ["bar-blue", "bar-cyan", "bar-green", "bar-purple", "bar-orange", "bar-gray"];
         var modelNames = summaries.SelectMany(fields => {
-            var names = new[] { "RequestedModel", "EffectiveModel", "ModelBefore", "ModelAfter" }
+            var names = new[] { "Model", "RequestedModel", "EffectiveModel", "ModelBefore", "ModelAfter" }
                 .Select(key => fields.GetValueOrDefault(key)).Where(name => !string.IsNullOrWhiteSpace(name)).Cast<string>().ToArray();
             return names.Length == 0 ? new[] { "(unknown)" } : names;
         }).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
@@ -353,9 +376,12 @@ public sealed class TokenomicsEventReplay : BackgroundService {
             var end = start + share;
             if (share > 0) stops.Add(FormattableString.Invariant($"{colors[index % colors.Length]} {start:F6}% {end:F6}%"));
             start = end;
-            return (Name: name, Tokens: Number(tokens), Share: share.ToString("F1", culture) + "%", Color: modelColors[index % modelColors.Length]);
+            return (Name: name, Tokens: CountLabel(outcomesByModel[name], tokens),
+                Share: outcomes.Any(fields => !HasUsage(fields)) ? "Unknown" : share.ToString("F1", culture) + "%",
+                Color: modelColors[index % modelColors.Length]);
         }).ToImmutableArray();
-        var users = summaries.Select(fields => (Name: Identity(fields, "UserId"), Tenant: Identity(fields, "Workload")))
+        var users = summaries.Where(fields => Application(fields) == null || !string.IsNullOrWhiteSpace(fields.GetValueOrDefault("UserId")))
+            .Select(fields => (Name: Identity(fields, "UserId"), Tenant: Identity(fields, "Workload")))
             .Distinct().Select(user => {
                 var usage = outcomesByUser[user].ToArray();
                 return (user.Name, user.Tenant, Total: usage.Sum(Total), Input: usage.Sum(fields => Tokens(fields, "InputTokens")),
@@ -364,11 +390,11 @@ public sealed class TokenomicsEventReplay : BackgroundService {
             }).OrderByDescending(user => user.Total).ThenBy(user => user.Name, StringComparer.Ordinal).ThenBy(user => user.Tenant, StringComparer.Ordinal)
             .Select((user, index) => {
                 var usage = outcomesByUser[(user.Name, user.Tenant)].ToArray();
-                var hasUserQuotaData = usage.Any(fields => quotaLimit(fields) is > 0);
+                var hasUserQuotaData = usage.Length > 0 && usage.All(HasUsage) && usage.Any(fields => quotaLimit(fields) is > 0);
                 var quotaPercent = usage.Where(fields => quotaLimit(fields) is > 0)
                     .Sum(fields => Total(fields) / quotaLimit(fields)!.Value * 100);
-                return (Rank: index + 1, user.Name, user.Tenant, Total: Number(user.Total), Input: Number(user.Input),
-                    Output: Number(user.Output), Cached: Number(user.Cached), Spend: hasPriceData ? money(user.Spend) : "Unavailable",
+                return (Rank: index + 1, user.Name, user.Tenant, Total: CountLabel(usage, user.Total), Input: CountLabel(usage, user.Input),
+                    Output: CountLabel(usage, user.Output), Cached: CountLabel(usage, user.Cached), Spend: SpendLabel(usage, user.Spend),
                     Quota: hasUserQuotaData ? quotaPercent.ToString("F0", culture) + "%" : "Unavailable",
                     QuotaColor: hasUserQuotaData ? quotaPercent >= 75 ? "quota-red" : quotaPercent >= 50 ? "quota-orange" : "quota-green" : "",
                     Color: "user-blue", Sparkline: "");
@@ -383,7 +409,7 @@ public sealed class TokenomicsEventReplay : BackgroundService {
         var tenantSpend = hasPriceData
             ? tenantSpendValues.Select((tenant, index) => (
                 tenant.Name,
-                Amount: money(tenant.Amount),
+                Amount: SpendLabel(outcomes.Where(fields => Identity(fields, "Workload") == tenant.Name), tenant.Amount),
                 Width: maximumTenantSpend == 0m
                     ? "0%"
                     : (tenant.Amount / maximumTenantSpend * 100m).ToString("F0", culture) + "%",
@@ -393,7 +419,7 @@ public sealed class TokenomicsEventReplay : BackgroundService {
         var tenantQuotaValues = outcomes
             .GroupBy(fields => Identity(fields, "Workload"), StringComparer.Ordinal)
             .Select(group => (Name: group.Key, Tokens: group.Sum(Total),
-                HasQuotaData: group.Any(fields => quotaLimit(fields) is > 0),
+                HasQuotaData: group.All(HasUsage) && group.Any(fields => quotaLimit(fields) is > 0),
                 QuotaPercent: group.Where(fields => quotaLimit(fields) is > 0)
                     .Sum(fields => Total(fields) / quotaLimit(fields)!.Value * 100)))
             .OrderByDescending(tenant => tenant.Tokens)
@@ -434,9 +460,9 @@ public sealed class TokenomicsEventReplay : BackgroundService {
             UserFilters = users.Select(user => user.Name).Distinct().Prepend("All users").ToImmutableArray(),
             ModelFilters = modelNames.Prepend("All models").ToImmutableArray(),
             Metrics = [
-                ("Total Tokens", Number(total), "", "▤", "blue", ""),
+                ("Total Tokens", CountLabel(outcomes, total), "", "▤", "blue", ""),
                 (_options.FileName is not null && (tokenomicsSettings is null || tokenomicsSettings.ModelCostPerToken.Count == 0)
-                    ? "Sample Spend (USD)" : "Total Spend (USD)", hasPriceData ? money(totalSpend) : "Unavailable", "", "$", "blue", ""),
+                    ? "Sample Spend (USD)" : "Total Spend (USD)", SpendLabel(outcomes, totalSpend), "", "$", "blue", ""),
                 ("Total Requests", Number(requests), "", "▣", "blue", ""),
                 ("Success Rate", outcomes.Length == 0 ? "Unavailable" : (outcomes.Count(fields => TokenomicsReplayOptions.GetStatus(fields) is >= 200 and < 300) * 100.0 / outcomes.Length).ToString("F1", culture) + "%", "", "✓", "green", ""),
                 ("Policy Actions", Number(policyActions.Length), "", "⬟", "red", ""),
@@ -445,6 +471,12 @@ public sealed class TokenomicsEventReplay : BackgroundService {
             Trend = trend, TokenAxisMaximum = maximum,
             TokenAxisTicks = Enumerable.Range(0, 5).Select(index => Number(maximum * (4 - index) / 4)).ToImmutableArray(),
             SpendTrend = spendTrend,
+            UnknownUsageBuckets = unknownUsageBuckets,
+            ConnectSpendPoints = orderedTrendBuckets.All(timestamp => trendByBucket.GetValueOrDefault(timestamp).Priced),
+            UsageCoverage = $"{outcomes.Count(HasUsage)} of {outcomes.Length} outcomes have complete usage; unknown/partial usage is not zero.",
+            Applications = outcomes.Where(fields => Application(fields) != null)
+                .GroupBy(fields => Application(fields)!, StringComparer.Ordinal).OrderBy(group => group.Key, StringComparer.Ordinal)
+                .Select(group => (group.Key, group.Count(), CountLabel(group, group.Sum(Total)), SpendLabel(group, group.Sum(spend)))).ToImmutableArray(),
             SpendAxisTicks = spendAxisTicks,
             HasPriceData = hasPriceData,
             HasQuotaData = hasQuotaData,
@@ -452,9 +484,11 @@ public sealed class TokenomicsEventReplay : BackgroundService {
                 ? $"Recorded {trendInterval} input (excluding cached), cached input, output tokens and calculated spend in UTC"
                 : $"Recorded {trendInterval} input (excluding cached), cached input and output tokens in UTC; no price data",
             SpendLine = spendLine,
-            TotalTokens = Number(total), Models = models,
-            ModelDescription = total == 0 ? "No recorded token usage" : string.Join(", ", models.Select(model => $"{model.Name} {model.Share}")),
-            ModelGradient = stops.Count == 0 ? "conic-gradient(#9ba9c1 0% 100%)" : $"conic-gradient({string.Join(", ", stops)})",
+            TotalTokens = CountLabel(outcomes, total), Models = models,
+            ModelDescription = outcomes.Any(fields => !HasUsage(fields)) ? "Unknown/partial usage; token shares are not complete."
+                : total == 0 ? "No recorded token usage" : string.Join(", ", models.Select(model => $"{model.Name} {model.Share}")),
+            ModelGradient = stops.Count == 0 || outcomes.Any(fields => !HasUsage(fields))
+                ? "conic-gradient(#9ba9c1 0% 100%)" : $"conic-gradient({string.Join(", ", stops)})",
             TenantSpend = tenantSpend,
             Quotas = quotas,
             Users = users,

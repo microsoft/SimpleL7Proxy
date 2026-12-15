@@ -1104,7 +1104,7 @@ public sealed class EventHubReader : BackgroundService
             ContainerApp = GetValue(eventData, "ContainerApp"),
             Replica = GetValue(eventData, "Replica"),
             UserId = GetValue(eventData, "UserID"),
-            Path = GetValue(eventData, "Path"),
+            Path = GetPath(eventData),
             Status = "Running",
             StatusMessage = "Enqueued, awaiting completion...",
             EventType = "S7P-ProxyRequestEnqueued",
@@ -1698,6 +1698,8 @@ public sealed class EventHubReader : BackgroundService
 
         AddHeaderLine(lines, "RequestHost", GetValue(eventData, "RequestHost"));
         AddHeaderLine(lines, "UserID", GetValue(eventData, "UserID"));
+        if (Guid.TryParse(GetValue(eventData, "ValidatedCallerAppId"), out var caller) && caller != Guid.Empty)
+            AddHeaderLine(lines, "ValidatedCallerAppId", caller.ToString("D"));
         AddHeaderLine(lines, "Priority", GetValue(eventData, "Priority"));
         AddHeaderLine(lines, "Priority2", GetValue(eventData, "Priority2"));
         AddHeaderLine(lines, "MID", GetValue(eventData, "MID"));
@@ -1773,7 +1775,7 @@ public sealed class EventHubReader : BackgroundService
             return parsedUri.PathAndQuery;
         }
 
-        return uri ?? "/";
+        return FirstNonEmpty(GetValue(eventData, "MatchedRoute"), "/")!;
     }
 
     private static string? FirstNonEmpty(params string?[] values)

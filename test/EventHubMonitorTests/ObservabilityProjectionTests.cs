@@ -18,6 +18,63 @@ public sealed class ObservabilityProjectionTests {
     ];
 
     [TestMethod]
+    public void Applications_AreIndependentOfUsersAndCanFilterRequests() {
+        var app = Guid.NewGuid().ToString("D");
+        var request = Request(1, "", "", 200, "/one") with {
+            RequestHeadersText = $"POST /one\nValidatedCallerAppId: {app}",
+            UserId = null,
+        };
+        var cache = ObservabilityProjectionCache.For(CreatePublication(request, Request(2, "person", "", 200, "/two")));
+        var all = cache.GetRequests("all", "All envs", "All users", "All models");
+        Assert.AreEqual(app, all.SuccessfulApplications.Single().Application);
+        Assert.AreEqual("person", all.SuccessfulUsers.Single().User);
+        var filtered = cache.GetRequests("all", "All envs", "All users", "All models", app);
+        Assert.AreEqual(1, filtered.FilteredRequests.Single().RequestNumber);
+        Assert.IsFalse(all.UserFilterOptions.Contains(app));
+        Assert.IsTrue(all.ApplicationFilterOptions.Contains(app));
+    }
+
+    [TestMethod]
+    public async Task Paths_UseMatchedRouteFromEnqueuePhaseWithoutRawPath() {
+        var mid = Guid.NewGuid().ToString("N");
+        var file = Path.GetTempFileName();
+        try {
+            await File.WriteAllLinesAsync(file, [
+                System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, string> {
+                    ["Type"] = "S7P-ProxyRequestEnqueued", ["MID"] = mid, ["Method"] = "POST", ["Status"] = "0",
+                    ["MatchedRoute"] = "Path_catalog", ["Priority"] = "2"
+                }),
+                System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, string> {
+                    ["Type"] = "S7P-ProxyRequest", ["MID"] = mid, ["Method"] = "POST", ["Status"] = "200",
+                    ["MatchedRoute"] = "Path_catalog", ["UsageAvailable"] = "false"
+                })
+            ]);
+            var monitor = new EventHubMonitorStore();
+            using var reader = new EventHubReader(monitor, new ProxyMetricsCatalog(),
+                Microsoft.Extensions.Options.Options.Create(new EventHubMonitorOptions { EventHubEnabled = false, LocalFilePath = file }),
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<EventHubReader>.Instance);
+            await reader.StartAsync(CancellationToken.None);
+            await reader.ExecuteTask!;
+            await reader.StopAsync(CancellationToken.None);
+            var imported = monitor.GetSnapshot().Requests.Single(item => item.EventType == "S7P-ProxyRequest").RequestHeadersText!;
+            StringAssert.StartsWith(imported, "Enqueue:");
+
+            var projection = ObservabilityProjectionCache.For(CreatePublication(
+                Request(1, "", "", 200, "") with {
+                    RequestHeadersText = imported,
+                    ResponseHeadersText = "x-backend-label: deployed-primary\nBackend-Host: http://backend:8080/"
+                },
+                Request(2, "", "", 200, "") with { RequestHeadersText = "POST /legacy\nMatchedRoute: Path_other" }))
+                .GetRequests("all", "All envs", "All users", "All models");
+            CollectionAssert.AreEquivalent(new[] { "Path_catalog", "/legacy" }, projection.SuccessfulPaths.Select(item => item.Path).ToArray());
+            Assert.AreEqual("http://backend:8080/", projection.EndpointTiles.Single().EndpointUsages.Single().TargetUrl);
+        }
+        finally {
+            File.Delete(file);
+        }
+    }
+
+    [TestMethod]
     public void RequestFilters_KeepGlobalStatsBackendsAndOptionsOutsideFilteredRequestSections() {
         var cache = ObservabilityProjectionCache.For(CreatePublication(
             Request(1, "alice", "model-one", 200, "/one"),
