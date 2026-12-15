@@ -1575,6 +1575,7 @@ public class ProxyWorker : IConfigChangeSubscriber
         }
         finally
         {
+            LLMStats? observedUsage = null;
             try
             {
                 if (request.IsBackgroundCheck && request.asyncWorker != null && memoryBuffer != null && processor != null)
@@ -1592,11 +1593,7 @@ public class ProxyWorker : IConfigChangeSubscriber
                         pr.UsageStats = LLMHandler.PopulateUsage(request.ObservedModel, request.EventData);
                         if (usageObserver?.GetUsage(request.ObservedModel) is { UsageAvailable: true } observed)
                         {
-                            pr.UsageStats = observed;
-                            request.EventData["Usage.Prompt_Tokens"] = observed.InputTokens.ToString(CultureInfo.InvariantCulture);
-                            request.EventData["Usage.Completion_Tokens"] = observed.OutputTokens.ToString(CultureInfo.InvariantCulture);
-                            request.EventData["Usage.Total_Tokens"] = observed.TotalTokens.ToString(CultureInfo.InvariantCulture);
-                            request.EventData["Usage.Cached_Tokens"] = observed.CachedTokens.ToString(CultureInfo.InvariantCulture);
+                            observedUsage = observed;
                         }
                         request.EventData["UsageAvailable"] = pr.UsageStats.UsageAvailable ? "true" : "false";
                         request.EventData["Usage.Available"] = request.EventData["UsageAvailable"];
@@ -1643,9 +1640,25 @@ public class ProxyWorker : IConfigChangeSubscriber
                     }
                 }
 
-                if (_wrkCntxt.Admission is { Enabled: true } admission)
+                try
                 {
-                    await admission.SettleFromResponseAsync(request, (int)proxyResponse.StatusCode).ConfigureAwait(false);
+                    if (_wrkCntxt.Admission is { Enabled: true } admission)
+                    {
+                        await admission.SettleFromResponseAsync(request, (int)proxyResponse.StatusCode).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    if (observedUsage is not null)
+                    {
+                        pr.UsageStats = observedUsage;
+                        request.EventData["Usage.Prompt_Tokens"] = observedUsage.InputTokens.ToString(CultureInfo.InvariantCulture);
+                        request.EventData["Usage.Completion_Tokens"] = observedUsage.OutputTokens.ToString(CultureInfo.InvariantCulture);
+                        request.EventData["Usage.Total_Tokens"] = observedUsage.TotalTokens.ToString(CultureInfo.InvariantCulture);
+                        request.EventData["Usage.Cached_Tokens"] = observedUsage.CachedTokens.ToString(CultureInfo.InvariantCulture);
+                        request.EventData["UsageAvailable"] = "true";
+                        request.EventData["Usage.Available"] = "true";
+                    }
                 }
                 
                 await _lifecycleManager.HandleBackgroundRequestLifecycle(request, processor!).ConfigureAwait(false);

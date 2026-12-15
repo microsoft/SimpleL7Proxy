@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
+using System.Diagnostics;
 using SimpleL7Proxy.Config;
 using SimpleL7Proxy.Events;
 using SimpleL7Proxy.Proxy;
@@ -12,6 +13,8 @@ namespace SimpleL7Proxy.Test;
 [TestClass]
 public sealed class PassThroughUsageObserverTests
 {
+    public TestContext TestContext { get; set; } = null!;
+
     private const string ResponsesJson = """
         {"id":"resp_fixture","object":"response","instructions":"private \"quoted\" sentinel \u00e9 \\ end",
          "output":[{"type":"message","content":[{"type":"output_text","text":"private-response-sentinel"}]}],
@@ -74,6 +77,46 @@ public sealed class PassThroughUsageObserverTests
 
 
         """.ReplaceLineEndings("\n");
+
+    [TestMethod]
+    [TestCategory("Benchmark")]
+    [DoNotParallelize]
+    public void Observe_ReportsPerChunkCpuOverhead()
+    {
+        const int payloadSize = 4 * 1024 * 1024;
+        var json = "{\"content\":\"" + new string('a', payloadSize) +
+            "\",\"usage\":{\"input_tokens\":11,\"output_tokens\":4}}";
+        var sse = string.Concat(Enumerable.Repeat(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"" + new string('a', 1000) + "\"}}]}\n\n", payloadSize / 1000)) +
+            "data: {\"usage\":{\"input_tokens\":11,\"output_tokens\":4}}\n\ndata: [DONE]\n\n";
+        foreach (var (body, mediaType) in new[] { (json, "application/json"), (sse, "text/event-stream") })
+        {
+            var bytes = Encoding.UTF8.GetBytes(body);
+            foreach (var chunkSize in new[] { 1024, 4096, 16384 })
+            {
+                var elapsed = new List<double>();
+                for (var sample = 0; sample < 6; sample++)
+                {
+                    using var content = Content("", mediaType);
+                    var observer = PassThroughUsageObserver.Create(content.Headers)!;
+                    using var stream = observer.Wrap(Stream.Null);
+                    var chunks = 0;
+                    var started = Stopwatch.GetTimestamp();
+                    for (var offset = 0; offset < bytes.Length; offset += chunkSize)
+                    {
+                        stream.Write(bytes.AsSpan(offset, Math.Min(chunkSize, bytes.Length - offset)));
+                        chunks++;
+                    }
+                    var duration = Stopwatch.GetElapsedTime(started).TotalMicroseconds / chunks;
+                    observer.Complete();
+                    Assert.IsTrue(observer.GetUsage(null).UsageAvailable);
+                    if (sample > 0) elapsed.Add(duration);
+                }
+                elapsed.Sort();
+                TestContext.WriteLine($"{mediaType} {chunkSize} bytes: {elapsed[elapsed.Count / 2]:F3} us/chunk");
+            }
+        }
+    }
 
     [TestMethod]
     public async Task Json_ObservesUsageAtEveryChunkBoundaryWithoutChangingBytes()
