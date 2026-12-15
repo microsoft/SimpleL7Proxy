@@ -175,6 +175,12 @@ public class ProxyConfig
     public bool TokenomicsEnable { get; set; } = true;
     [ConfigOption("Logging:ObserveRequestMetadata", Mode = ConfigMode.Cold)]
     public bool ObserveRequestMetadata { get; set; } = false;
+    /// <summary>
+    /// With <see cref="ObserveRequestMetadata"/> on and Tokenomics off, observes usage counts in successful JSON and
+    /// event-stream responses copied by the default pass-through processor, without changing the response.
+    /// </summary>
+    [ConfigOption("Logging:ObservePassThroughUsage", Mode = ConfigMode.Cold)]
+    public bool ObservePassThroughUsage { get; set; } = false;
     [ConfigOption("Tokenomics:Options")]
     public string TokenomicsOptions { get; set; } = new TokenomicsSettings().ToString();
     [ConfigOption("Tokenomics:MetricsServer")]

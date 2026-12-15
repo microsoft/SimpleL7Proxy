@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
@@ -1500,6 +1501,7 @@ public class ProxyWorker : IConfigChangeSubscriber
         }
 
         MemoryStream? memoryBuffer = null;
+        var usageObserver = CreateUsageObserver(_options, request, proxyResponse, processorName, resolvedProcessor);
         
         try
         {
@@ -1538,7 +1540,9 @@ public class ProxyWorker : IConfigChangeSubscriber
                 _logger.LogDebug("Streaming to {Destination} for request {Guid}", destinationType, request.Guid);
 
                 var addedToFlusher = _streamFlusher.AddStream(destination);
-                await processor.CopyToAsync(proxyResponse.Content, destination, request.DebugStream).ConfigureAwait(false);
+                await processor.CopyToAsync(proxyResponse.Content, usageObserver?.Wrap(destination) ?? destination,
+                    request.DebugStream).ConfigureAwait(false);
+                usageObserver?.Complete();
                 if (addedToFlusher)
                 {
                     _streamFlusher.RemoveStream(destination);
@@ -1586,6 +1590,14 @@ public class ProxyWorker : IConfigChangeSubscriber
                     if (!_options.TokenomicsEnable && _options.ObserveRequestMetadata)
                     {
                         pr.UsageStats = LLMHandler.PopulateUsage(request.ObservedModel, request.EventData);
+                        if (usageObserver?.GetUsage(request.ObservedModel) is { UsageAvailable: true } observed)
+                        {
+                            pr.UsageStats = observed;
+                            request.EventData["Usage.Prompt_Tokens"] = observed.InputTokens.ToString(CultureInfo.InvariantCulture);
+                            request.EventData["Usage.Completion_Tokens"] = observed.OutputTokens.ToString(CultureInfo.InvariantCulture);
+                            request.EventData["Usage.Total_Tokens"] = observed.TotalTokens.ToString(CultureInfo.InvariantCulture);
+                            request.EventData["Usage.Cached_Tokens"] = observed.CachedTokens.ToString(CultureInfo.InvariantCulture);
+                        }
                         request.EventData["UsageAvailable"] = pr.UsageStats.UsageAvailable ? "true" : "false";
                         request.EventData["Usage.Available"] = request.EventData["UsageAvailable"];
                     }
@@ -1649,6 +1661,20 @@ public class ProxyWorker : IConfigChangeSubscriber
             }
         }
     }
+
+    /// <summary>
+    /// Creates a usage observer only when pass-through usage observation is enabled in observe-only mode and the
+    /// successful response is copied by the default pass-through processor. Returns <see langword="null"/> otherwise,
+    /// which leaves streaming and usage handling exactly as they were.
+    /// </summary>
+    internal static PassThroughUsageObserver? CreateUsageObserver(ProxyConfig options, RequestData request,
+        HttpResponseMessage response, string processorName, string resolvedProcessor) =>
+        options.ObservePassThroughUsage && !options.TokenomicsEnable && options.ObserveRequestMetadata &&
+        !request.IsBackgroundCheck && (int)response.StatusCode is >= 200 and <= 299 &&
+        string.Equals(processorName, StreamProcessorFactory.DEFAULT_PROCESSOR, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(resolvedProcessor, StreamProcessorFactory.DEFAULT_PROCESSOR, StringComparison.Ordinal)
+            ? PassThroughUsageObserver.Create(response.Content?.Headers)
+            : null;
 
     private async Task HandleBackgroundCheckResultAsync(
         RequestData request,
