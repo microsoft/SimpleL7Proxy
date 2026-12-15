@@ -21,6 +21,7 @@ public sealed class EventHubRecoveryTests
     [DataRow("create")]
     [DataRow("send-sync")]
     [DataRow("send-async")]
+    [DataRow("late-sends")]
     [DataRow("startup")]
     public async Task OutageRecoversReadinessAndDeliversTheBacklog(string fault)
     {
@@ -58,7 +59,20 @@ public sealed class EventHubRecoveryTests
             {
                 await UntilAsync(() => health.GetStatus().Item2 == HealthStatusEnum.ReadinessReady);
                 transport.Fault = fault;
-                Enqueue(10);
+                if (fault == "late-sends")
+                {
+                    for (var batch = 1; batch <= 6; ++batch)
+                    {
+                        Enqueue(10);
+                        await UntilAsync(() => Volatile.Read(ref transport.Pending) == batch);
+                    }
+                    await Task.Delay(50);
+                    transport.FailPending();
+                }
+                else
+                {
+                    Enqueue(10);
+                }
             }
             await UntilAsync(() => Volatile.Read(ref transport.Failures) >= 2 &&
                 health.GetStatus().Item2 == HealthStatusEnum.ReadinessFailedHosts);
@@ -68,6 +82,14 @@ public sealed class EventHubRecoveryTests
             Assert.AreEqual(HealthStatusEnum.ReadinessZeroHosts, health.GetStatus().Item2);
 
             transport.Fault = null;
+            if (fault == "late-sends")
+            {
+                // Only the probe can finish. The other sends and new work must still get dispatched.
+                await UntilAsync(() => clients.Count == 0 && Volatile.Read(ref transport.Resends) >= 7 &&
+                    health.GetStatus().Item2 == HealthStatusEnum.ReadinessReady, timeoutMs: 1250);
+                Assert.AreEqual(1, logger.Lines.Count(line => line.Contains("retry delay", StringComparison.Ordinal)));
+                transport.Replay.TrySetResult();
+            }
             await UntilAsync(() => transport.Delivered.Count == expected.Count && clients.Count == 0 &&
                 health.GetStatus().Item2 == HealthStatusEnum.ReadinessReady);
             Assert.IsTrue(clients.IsHealthy());
@@ -78,6 +100,8 @@ public sealed class EventHubRecoveryTests
         finally
         {
             transport.Fault = null;
+            transport.Replay.TrySetResult();
+            transport.PendingFailure.TrySetCanceled();
             await clients.StopTimerAsync().WaitAsync(TimeSpan.FromSeconds(10));
         }
         Assert.AreEqual(transport.Created, transport.Disposed);
@@ -101,9 +125,9 @@ public sealed class EventHubRecoveryTests
         Assert.AreEqual(transport.Created, transport.Disposed);
     }
 
-    private static async Task UntilAsync(Func<bool> condition)
+    private static async Task UntilAsync(Func<bool> condition, int timeoutMs = 15_000)
     {
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var deadline = new CancellationTokenSource(timeoutMs);
         while (!condition()) await Task.Delay(20, deadline.Token);
     }
 
@@ -111,8 +135,16 @@ public sealed class EventHubRecoveryTests
     {
         private readonly Dictionary<EventDataBatch, List<EventData>> _batches = [];
         public readonly ConcurrentQueue<string> Delivered = new();
+        public readonly TaskCompletionSource PendingFailure = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource Replay = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public volatile string? Fault;
-        public int Failures, Created, Disposed;
+        public int Failures, Created, Disposed, Pending, Resends;
+
+        public void FailPending()
+        {
+            Interlocked.Add(ref Failures, Pending);
+            PendingFailure.SetException(new IOException(PrivateText));
+        }
 
         public Task OpenAsync(CancellationToken token) => Task.CompletedTask;
         public Task CloseAsync(CancellationToken token) => Task.CompletedTask;
@@ -131,8 +163,20 @@ public sealed class EventHubRecoveryTests
         {
             if (Fault == "send-sync") throw Failure();
             if (Fault == "send-async") return Task.FromException(Failure());
+            if (Fault == "late-sends")
+            {
+                Interlocked.Increment(ref Pending);
+                return PendingFailure.Task;
+            }
+            if (Pending > 0 && Interlocked.Increment(ref Resends) > 1)
+                return DeliverAfterReleaseAsync(_batches[batch], token);
             foreach (var item in _batches[batch]) Delivered.Enqueue(item.EventBody.ToString());
             return Task.CompletedTask;
+        }
+        private async Task DeliverAfterReleaseAsync(List<EventData> events, CancellationToken token)
+        {
+            await Replay.Task.WaitAsync(token);
+            foreach (var item in events) Delivered.Enqueue(item.EventBody.ToString());
         }
         public void DisposeBatch(EventDataBatch batch)
         {

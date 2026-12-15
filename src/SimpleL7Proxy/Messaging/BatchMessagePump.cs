@@ -38,6 +38,8 @@ internal sealed class BatchMessagePump<TBatch, TItem> : IDisposable
     private int _flushedThisMinute;
     private int _flushedLastMinute;
     private long _currentMinuteTicks;
+    private long _sendSequence;
+    private long _lastSuccessfulSend;
     private bool _disposed;
 
     public BatchMessagePump(
@@ -154,7 +156,7 @@ internal sealed class BatchMessagePump<TBatch, TItem> : IDisposable
 
     private async Task RunAsync(CancellationToken lifetimeToken)
     {
-        var pendingTasks = new List<(Task Task, List<TItem> Items, int Count, TBatch Batch)>();
+        var pendingTasks = new List<(Task Task, List<TItem> Items, int Count, TBatch Batch, long Attempt)>();
         var pendingItems = new List<TItem>();
         using var timer = new PeriodicTimer(NormalWaitInterval);
         var lastSendTime = DateTime.UtcNow;
@@ -231,7 +233,7 @@ internal sealed class BatchMessagePump<TBatch, TItem> : IDisposable
                 else
                 {
                     ReEnqueueItems(pendingItems);
-                    foreach (var (task, items, count, batch) in pendingTasks)
+                    foreach (var (task, items, count, batch, _) in pendingTasks)
                     {
                         try
                         {
@@ -269,7 +271,7 @@ internal sealed class BatchMessagePump<TBatch, TItem> : IDisposable
     }
 
     private async Task DrainAndCloseAsync(
-        List<(Task Task, List<TItem> Items, int Count, TBatch Batch)> pendingTasks,
+        List<(Task Task, List<TItem> Items, int Count, TBatch Batch, long Attempt)> pendingTasks,
         List<TItem> pendingItems)
     {
         while (true)
@@ -285,7 +287,7 @@ internal sealed class BatchMessagePump<TBatch, TItem> : IDisposable
             }
             else if (pendingTasks.Count > 0)
             {
-                foreach (var (task, items, _, batch) in pendingTasks)
+                foreach (var (task, items, _, batch, _) in pendingTasks)
                 {
                     try
                     {
@@ -325,7 +327,7 @@ internal sealed class BatchMessagePump<TBatch, TItem> : IDisposable
     }
 
     private bool DispatchBatch(
-        List<(Task Task, List<TItem> Items, int Count, TBatch Batch)> pendingTasks,
+        List<(Task Task, List<TItem> Items, int Count, TBatch Batch, long Attempt)> pendingTasks,
         ref List<TItem> pendingItems, CancellationToken token)
     {
         if (_batch is not { } sentBatch)
@@ -338,12 +340,7 @@ internal sealed class BatchMessagePump<TBatch, TItem> : IDisposable
 
         try
         {
-            var sendTask = _transport.SendAsync(_destination, sentBatch, _options.RecoveryLogger is null ? CancellationToken.None : token);
-            pendingTasks.Add((sendTask, pendingItems, flushedCount, sentBatch));
-        }
-        catch (Exception ex) when (_options.RecoveryLogger is not null)
-        {
-            pendingTasks.Add((Task.FromException(ex), pendingItems, flushedCount, sentBatch));
+            pendingTasks.Add((StartSend(sentBatch, token), pendingItems, flushedCount, sentBatch, ++_sendSequence));
         }
         catch
         {
@@ -356,6 +353,18 @@ internal sealed class BatchMessagePump<TBatch, TItem> : IDisposable
         // Transfer ownership before allocating the next batch; a failed create must not replay a successful send.
         pendingItems = [];
         return true;
+    }
+
+    private Task StartSend(TBatch batch, CancellationToken token)
+    {
+        try
+        {
+            return _transport.SendAsync(_destination, batch, _options.RecoveryLogger is null ? CancellationToken.None : token);
+        }
+        catch (Exception ex) when (_options.RecoveryLogger is not null)
+        {
+            return Task.FromException(ex);
+        }
     }
 
     private ValueTask<TBatch> NextBatchAsync(bool dispatched, CancellationToken token) =>
@@ -393,14 +402,25 @@ internal sealed class BatchMessagePump<TBatch, TItem> : IDisposable
         }
     }
 
-    private async ValueTask HarvestCompletedSendsAsync(List<(Task Task, List<TItem> Items, int Count, TBatch Batch)> pendingTasks,
+    private async ValueTask HarvestCompletedSendsAsync(List<(Task Task, List<TItem> Items, int Count, TBatch Batch, long Attempt)> pendingTasks,
         CancellationToken token)
     {
         for (int i = pendingTasks.Count - 1; i >= 0; i--)
         {
-            var (task, items, count, batch) = pendingTasks[i];
+            var (task, items, count, batch, attempt) = pendingTasks[i];
             if (!task.IsCompleted)
             {
+                continue;
+            }
+
+            // A later send already proved recovery, even if this older failure arrived on another tick.
+            // Keep ownership in the pending list and pipeline the replay alongside new work.
+            if (!task.IsCompletedSuccessfully && _options.RecoveryLogger is not null && attempt < _lastSuccessfulSend)
+            {
+                token.ThrowIfCancellationRequested();
+                _options.RecoveryLogger.LogDebug("Replaying earlier failed batch ({ErrorType}).",
+                    task.Exception?.GetBaseException().GetType().Name ?? nameof(OperationCanceledException));
+                pendingTasks[i] = (StartSend(batch, token), items, count, batch, ++_sendSequence);
                 continue;
             }
 
@@ -415,13 +435,15 @@ internal sealed class BatchMessagePump<TBatch, TItem> : IDisposable
                         ReEnqueueItems(items);
                         continue;
                     }
-                    // Retry the same batch before dequeuing more events, so the existing backlog signal remains effective.
+                    // Only one probe backs off. While it fails the queue keeps signalling backpressure.
                     await RetryAsync("send", async ct =>
                     {
                         await _transport.SendAsync(_destination, batch, ct).ConfigureAwait(false);
                         return true;
                     }, token, failure).ConfigureAwait(false);
+                    attempt = ++_sendSequence;
                 }
+                _lastSuccessfulSend = Math.Max(_lastSuccessfulSend, attempt);
                 UpdateFlushMetrics(count);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
