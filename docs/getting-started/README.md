@@ -1,53 +1,110 @@
 # Run SimpleL7Proxy
 
-Start the proxy, connect a backend, then confirm a request reaches it.
+Start SimpleL7Proxy, connect one backend, and confirm that a request reaches it.
 
 ## TL;DR
 
-1. **Run:** [deploy to Azure Container Apps](container-apps.md).
-2. **Connect:** use CompanionApp to [add a host](companionapp-add-host.md) and [assign models and APIs](companionapp-model-routing.md).
-3. **Verify:** [send a request in Investigator](companionapp-investigator.md) and [check proxy health](verify.md).
+1. **Choose:** deploy to Azure for a hosted environment, or run locally to try a release or develop changes.
+2. **Connect:** add one backend through CompanionApp, App Configuration, or environment variables.
+3. **Verify:** send a model request and confirm its response and `BackendHost`.
 
-## 1. Run
+<a id="1-run"></a>
 
-**Deploy the proxy and CompanionApp to Azure Container Apps.**
+## Deployment Scenario
 
-Follow [Deploy to Azure Container Apps](container-apps.md), selecting CompanionApp for deployment, then open its URL from the deployment output.
+Choose **Azure deployment** or **Local deployment**, then select its link to follow the setup instructions.
 
-> [!WARNING]
-> The prebuilt deployment starts with the proxy and CompanionApp unlocked. Unauthorized users could send requests or change proxy configuration. Running them without access controls is not recommended. CompanionApp reminds you in each browser session while its authentication is disabled; follow its setup instructions and [secure the proxy](../how-to/configure-security.md).
+<table width="100%">
+<thead>
+<tr>
+<th width="50%">Azure deployment</th>
+<th width="50%">Local deployment</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Benefit:</strong> get a hosted proxy and CompanionApp using prebuilt images.</td>
+<td><strong>Benefit:</strong> run locally with .NET, build a Docker image from source, or try a prebuilt Docker image.</td>
+</tr>
+<tr>
+<td><strong>Tradeoff:</strong> creates billable Azure resources.</td>
+<td><strong>Tradeoff:</strong> you manage the local process or container; CompanionApp is a separate setup.</td>
+</tr>
+<tr>
+<td><strong>Scenario:</strong> complete install.</td>
+<td><strong>Scenario:</strong> runs only the proxy.</td>
+</tr>
+<tr>
+<td><a href="../../deployment/README.md">Deploy to Azure</a></td>
+<td><a href="../getting-started-developer/README.md">Open the local deployment guide</a></td>
+</tr>
+</tbody>
+</table>
 
-## 2. Connect
+<a id="2-connect"></a>
 
-**After the proxy is deployed, configure a backend in CompanionApp.**
+## Connect a backend
 
-1. Open CompanionApp and connect it to the proxy's App Configuration store and label. See [configuration prerequisites](../../src/CompanionApp/configuration.md#configuration-prerequisites).
-2. [Add a host](companionapp-add-host.md) for your backend.
-3. [Assign models and APIs](companionapp-model-routing.md) to the host and save your changes.
+Need an endpoint first? [Get a model endpoint](get-an-endpoint.md) using the included LLM Simulator, Foundry, or APIM.
 
-To configure a backend with environment variables instead, follow [Connect an endpoint](connect-endpoint.md), [Connect APIM](connect-apim.md), or [Use the LLM Simulator](connect-llm-simulator.md). Restart the proxy with the selected host configuration.
+There are three ways to add a backend.
 
-## 3. Verify
+<table width="100%">
+<thead>
+<tr>
+<th width="33%">CompanionApp</th>
+<th width="34%">App Configuration</th>
+<th width="33%">Environment variables</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Use the interface to add a backend, enter its connection details, and save the configuration.</td>
+<td>Add the backend's connection settings directly to the proxy's configuration store, then trigger a refresh.</td>
+<td>Add the backend's connection settings to the proxy's startup environment, then restart the proxy.</td>
+</tr>
+<tr>
+<td><a href="companionapp-add-host.md">Add a host in CompanionApp</a></td>
+<td><a href="../how-to/configure-app-configuration.md">Update App Configuration</a></td>
+<td><a href="../reference/backend-hosts.md">Configure host environment variables</a></td>
+</tr>
+</tbody>
+</table>
 
-**Check proxy health, then send a request through Investigator.**
+<a id="3-verify"></a>
 
-```bash
-PROXY_URL="https://<proxy-url>"
-curl -i "$PROXY_URL/liveness"
-curl -i "$PROXY_URL/readiness"
-```
+## Test the backend connection
 
-- Replace `<proxy-url>` with the proxy URL from the deployment output.
-- `/liveness` returns `200 OK` when the proxy is running.
-- `/readiness` returns `200 OK` when the proxy is ready to accept traffic.
-- [Send a request with Investigator](companionapp-investigator.md), then use [Verify SimpleL7Proxy](verify.md) to check the response and selected backend.
+Choose CompanionApp or curl to send a request through the proxy and test the backend connection.
 
-> [!TIP]
-> A `503` from `/readiness` can indicate incomplete startup, no eligible backend, or an event or blob queue backlog. Check the [health endpoints](../reference/health-endpoints.md) and [verification guide](verify.md).
+<table width="100%">
+<thead>
+<tr>
+<th width="50%">CompanionApp</th>
+<th width="50%">curl</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Use Investigator to select a model and API, send a prompt, and review the response status and duration.</td>
+<td>Use the terminal to send a model request and inspect the response and headers.</td>
+</tr>
+<tr>
+<td><a href="companionapp-investigator.md">Test with Investigator</a></td>
+<td><a href="verify.md">Test with curl</a></td>
+</tr>
+</tbody>
+</table>
 
-## Next steps
+Follow your selected testing guide. If you enabled inbound proxy authentication, include its required credentials.
 
-- [Explore the CompanionApp visual guides](companionapp-visual-guide.md).
-- [Configure runtime settings](../reference/environment-variables.md).
-- [Troubleshoot a failure](../troubleshooting/README.md).
-- [Explore proofs of concept](../pocs/README.md).
+## What next?
+
+You now have a proxy that forwards requests to a backend. Before sharing access, [configure security](../how-to/configure-security.md).
+
+Explore next:
+
+- [Check backend health](check-backend-health.md) for probes and diagnostic reports.
+- [Inspect request details](companionapp-request-details.md) to follow request processing.
+- [Use CompanionApp](companionapp-visual-guide.md) for routing, pricing, and reports.
+- [Configuration reference](../reference/configuration.md) for advanced settings.
