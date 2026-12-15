@@ -4,6 +4,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
+using SharedParser.Tokenomics.LLM.Usage;
 
 namespace SimpleL7Proxy.StreamProcessor;
 
@@ -17,6 +18,9 @@ public abstract class UsageStreamProcessor : BaseStreamProcessor
 
     private readonly bool _includeSafetySignals;
     private readonly Dictionary<string, string> _usageFields = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, string>? _anthropicUsage;
+    private bool _anthropicUsageInvalid;
+    private bool _copyCompleted;
     private bool _backgroundFlag;
     private bool _contentFiltered;
     private bool _jailbreakDetected;
@@ -35,7 +39,7 @@ public abstract class UsageStreamProcessor : BaseStreamProcessor
         ArgumentNullException.ThrowIfNull(outputStream);
         ThrowIfDisposed();
 
-        var decoder = new ResponseEnvelopeDecoder(ObserveScalar, RecordParseError);
+        var decoder = new ResponseEnvelopeDecoder(ObserveScalar, RecordParseError, ObserveMessage);
         var buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
 
         try
@@ -49,6 +53,7 @@ public abstract class UsageStreamProcessor : BaseStreamProcessor
             }
 
             decoder.Complete();
+            _copyCompleted = true;
         }
         catch (IOException exception) when (exception.Message.Contains("Connection reset by peer", StringComparison.OrdinalIgnoreCase))
         {
@@ -68,6 +73,44 @@ public abstract class UsageStreamProcessor : BaseStreamProcessor
         {
             BackgroundRequestId = string.Empty;
         }
+    }
+
+    /// <summary>
+    /// Returns Messages usage for reporting, or null for other response formats.
+    /// The processor's original fields remain unchanged for settlement and accounting.
+    /// </summary>
+    public LLMStats? GetObservedAnthropicUsage(string? model)
+    {
+        if (_anthropicUsage is null) return null;
+        var complete = _copyCompleted && !_anthropicUsageInvalid && _parseError is null &&
+            _anthropicUsage.ContainsKey("usage.output_tokens") &&
+            (_anthropicUsage.ContainsKey("usage.input_tokens") || _anthropicUsage.ContainsKey("message.usage.input_tokens"));
+        var usage = complete
+            ? PassThroughUsageObserver.NormalizeUsage(model, _anthropicUsage, anthropicMessages: true)
+            : new LLMStats();
+        usage.IsContentFiltered = _contentFiltered;
+        usage.IsJailbreakDetected = _jailbreakDetected;
+        return usage;
+    }
+
+    private void ObserveMessage(JsonScalarObserver envelope, bool streaming)
+    {
+        if (streaming ? envelope.MessageType is not ("message_start" or "message_delta") : envelope.MessageType != "message")
+            return;
+
+        _anthropicUsage ??= new(StringComparer.OrdinalIgnoreCase);
+        if (envelope.UsageFields is null) return;
+        var opening = envelope.MessageType == "message_start";
+        foreach (var (path, value) in envelope.UsageFields)
+        {
+            // message_start output is provisional, even when the final delta measures zero.
+            if (!path.StartsWith(opening ? "message.usage." : "usage.", StringComparison.OrdinalIgnoreCase) ||
+                opening && path.Equals("message.usage.output_tokens", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (!PassThroughUsageObserver.StoreMaximum(_anthropicUsage, path, value))
+                _anthropicUsageInvalid = true;
+        }
+        _anthropicUsageInvalid |= envelope.UsageOverflow;
     }
 
     public override void GetStats(IDictionary<string, string> eventData, HttpResponseHeaders headers)
@@ -204,6 +247,7 @@ public abstract class UsageStreamProcessor : BaseStreamProcessor
     {
         private readonly Action<string, JsonTokenType, string> _observeScalar;
         private readonly Action<string> _recordError;
+        private readonly Action<JsonScalarObserver, bool> _observeMessage;
         private readonly MemoryStream _lineBuffer = new();
         private readonly MemoryStream _sseData = new();
         private EnvelopeKind _kind;
@@ -211,10 +255,12 @@ public abstract class UsageStreamProcessor : BaseStreamProcessor
 
         public ResponseEnvelopeDecoder(
             Action<string, JsonTokenType, string> observeScalar,
-            Action<string> recordError)
+            Action<string> recordError,
+            Action<JsonScalarObserver, bool> observeMessage)
         {
             _observeScalar = observeScalar;
             _recordError = recordError;
+            _observeMessage = observeMessage;
         }
 
         public void Consume(ReadOnlySpan<byte> bytes)
@@ -249,12 +295,6 @@ public abstract class UsageStreamProcessor : BaseStreamProcessor
 
         public void Complete()
         {
-            if (_kind == EnvelopeKind.Json)
-            {
-                _jsonObserver!.Complete();
-                return;
-            }
-
             if (_lineBuffer.Length > 0)
             {
                 ProcessLine();
@@ -263,6 +303,7 @@ public abstract class UsageStreamProcessor : BaseStreamProcessor
             if (_kind == EnvelopeKind.Json)
             {
                 _jsonObserver!.Complete();
+                _observeMessage(_jsonObserver, false);
                 return;
             }
 
@@ -370,6 +411,7 @@ public abstract class UsageStreamProcessor : BaseStreamProcessor
 
             var observer = new JsonScalarObserver(_observeScalar, _recordError);
             observer.Consume(payload[jsonStart..], isFinalBlock: true);
+            _observeMessage(observer, true);
         }
 
         private static bool StartsWithSseField(ReadOnlySpan<byte> line) =>
@@ -424,6 +466,9 @@ public abstract class UsageStreamProcessor : BaseStreamProcessor
         private byte[] _pendingBytes = [];
         private string? _pendingProperty;
         private bool _failed;
+        public string? MessageType { get; private set; }
+        public Dictionary<string, string>? UsageFields { get; private set; }
+        public bool UsageOverflow { get; private set; }
 
         public JsonScalarObserver(
             Action<string, JsonTokenType, string> observeScalar,
@@ -502,6 +547,12 @@ public abstract class UsageStreamProcessor : BaseStreamProcessor
                     break;
 
                 case JsonTokenType.String:
+                    if (reader.CurrentDepth == 1 && _pendingProperty == "type")
+                    {
+                        MessageType = reader.ValueTextEquals("message"u8) ? "message" :
+                            reader.ValueTextEquals("message_start"u8) ? "message_start" :
+                            reader.ValueTextEquals("message_delta"u8) ? "message_delta" : null;
+                    }
                     if (ShouldObserveScalar())
                     {
                         ObserveScalar(reader.TokenType, reader.GetString() ?? string.Empty);
@@ -590,6 +641,12 @@ public abstract class UsageStreamProcessor : BaseStreamProcessor
             var path = _pathSegments.Count == 0
                 ? _pendingProperty
                 : string.Concat(string.Join('.', _pathSegments), ".", _pendingProperty);
+            if (path.StartsWith("usage.", StringComparison.OrdinalIgnoreCase) ||
+                path.StartsWith("message.usage.", StringComparison.OrdinalIgnoreCase))
+            {
+                UsageFields ??= new(StringComparer.OrdinalIgnoreCase);
+                UsageOverflow |= !PassThroughUsageObserver.StoreMaximum(UsageFields, path, value);
+            }
             _observeScalar(path, tokenType, value);
             _pendingProperty = null;
         }

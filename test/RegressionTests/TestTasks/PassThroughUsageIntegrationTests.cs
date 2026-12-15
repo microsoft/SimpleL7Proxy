@@ -20,6 +20,13 @@ public sealed partial class PolicyScenarioIntegrationTests {
     [DataRow("sse-anthropic", DisplayName = "Anthropic-style events")]
     [DataRow("sse-chat", DisplayName = "OpenAI-style events")]
     [DataRow("explicit-openai", DisplayName = "explicit processor")]
+    [DataRow("explicit-message-json", DisplayName = "Tokenomics: Messages JSON without a model")]
+    [DataRow("explicit-message-sse", DisplayName = "Tokenomics: Messages SSE with a deployment alias")]
+    [DataRow("explicit-message-zero", DisplayName = "Tokenomics: measured zero replaces provisional output")]
+    [DataRow("explicit-message-output", DisplayName = "Tokenomics: output alone is not complete usage")]
+    [DataRow("explicit-message-start", DisplayName = "Tokenomics: no final delta")]
+    [DataRow("explicit-message-missing", DisplayName = "Tokenomics: missing usage")]
+    [DataRow("explicit-message-invalid", DisplayName = "Tokenomics: invalid cache count suppresses every alias")]
     [TestCategory("Integration")]
     [Timeout(120_000)]
     public async Task PassThroughUsage_ObservesDefaultProcessorResponsesWithoutChangingThem(string scenario) {
@@ -29,7 +36,20 @@ public sealed partial class PolicyScenarioIntegrationTests {
             "json-input-only" => (".json", "file", null, null, "{\"output\":[],\"usage\":{\"input_tokens\":11}}\n"),
             "json-zero-output" => (".json", "file", null, null, "{\"output\":[],\"usage\":{\"input_tokens\":11,\"output_tokens\":0}}\n"),
             "text" => (".txt", "file", null, null, PassThroughResponsesJson.Replace("{0}", "private-response-sentinel", StringComparison.Ordinal)),
-            "sse-anthropic" => (".txt", "file-stream", "Inline", "claude-sonnet-4-5", string.Join("\n",
+            "explicit-message-json" => (".json", "file-stream", "Tokenomics", null,
+                """{"type":"message","usage":{"input_tokens":25,"cache_read_input_tokens":10,"cache_creation_input_tokens":5,"output_tokens":15}}""" + "\n"),
+            "explicit-message-output" => (".txt", "file-stream", "Tokenomics", "claude-sonnet-4-5",
+                "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":15}}\n\n"),
+            "explicit-message-missing" => (".json", "file-stream", "Tokenomics", "claude-sonnet-4-5",
+                "{\"type\":\"message\",\"content\":[]}\n"),
+            "explicit-message-invalid" => (".json", "file-stream", "Tokenomics", null,
+                """{"usage":{"input_tokens":25,"output_tokens":15,"cache_read_input_tokens":-1,"total_tokens":40,"input_tokens_details":{"cached_tokens":2}},"type":"message"}""" + "\n"),
+            "explicit-message-start" or "explicit-message-zero" => (".txt", "file-stream", "Tokenomics", "claude-sonnet-4-5",
+                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n" +
+                (scenario == "explicit-message-zero" ? "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":0}}\n\n" : "")),
+            "sse-anthropic" or "explicit-message-sse" => (".txt", "file-stream",
+                scenario == "sse-anthropic" ? "Inline" : "Tokenomics",
+                scenario == "sse-anthropic" ? "claude-sonnet-4-5" : "deployment-alias", string.Join("\n",
                 "event: message_start",
                 "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_fixture\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":25,\"cache_creation_input_tokens\":5,\"cache_read_input_tokens\":10,\"output_tokens\":1}}}",
                 "",
@@ -58,7 +78,8 @@ public sealed partial class PolicyScenarioIntegrationTests {
         (int Input, int Output, int Cached, int Total)? expected = scenario switch {
             "json" => (11, 4, 3, 15),
             "json-zero-output" => (11, 0, 0, 11),
-            "sse-anthropic" => (40, 15, 10, 55),
+            "sse-anthropic" or "explicit-message-json" or "explicit-message-sse" => (40, 15, 10, 55),
+            "explicit-message-zero" => (7, 0, 0, 7),
             "sse-chat" => (58, 1000, 4, 1058),
             "explicit-openai" => (11, 7, 0, 18),
             _ => null
@@ -72,7 +93,7 @@ public sealed partial class PolicyScenarioIntegrationTests {
                 ["AdmissionMode"] = "off",
                 ["TokenomicsEnable"] = "false",
                 ["ObserveRequestMetadata"] = "true",
-                ["ObservePassThroughUsage"] = scenario == "json-off" ? "false" : "true",
+                ["ObservePassThroughUsage"] = scenario == "json-off" || processor == "Tokenomics" ? "false" : "true",
                 ["EventModelLabels"] = "gpt-4o",
                 ["LogToEvents"] = "backend,proxy,tokenomics,exception",
                 ["Path_observe"] = "prefix=/observe;hosts=Host_retry_after;stripprefix=true",
@@ -114,6 +135,14 @@ public sealed partial class PolicyScenarioIntegrationTests {
                 }
 
                 Assert.AreEqual(expected is null ? "false" : "true", GetProperty(proxyRequest, "Usage.Available"));
+                if (processor == "Tokenomics") {
+                    Assert.AreEqual(expected is null ? "false" : "true", GetProperty(proxyRequest, "UsageAvailable"));
+                    Assert.IsFalse(log.Contains("CacheCreationTokens", StringComparison.OrdinalIgnoreCase));
+                    Assert.IsFalse(log.Contains("cache_creation_input_tokens", StringComparison.OrdinalIgnoreCase));
+                    Assert.IsFalse(log.Contains("cache_read_input_tokens", StringComparison.OrdinalIgnoreCase));
+                    Assert.IsFalse(summary.TryGetProperty("Usage.Input_Tokens", out _));
+                    Assert.IsFalse(proxyRequest.TryGetProperty("InputTokens", out _));
+                }
                 Assert.AreEqual(expected?.Input.ToString(), GetProperty(proxyRequest, "Usage.Prompt_Tokens"));
                 Assert.AreEqual(expected?.Output.ToString(), GetProperty(proxyRequest, "Usage.Completion_Tokens"));
                 Assert.AreEqual(expected?.Total.ToString(), GetProperty(proxyRequest, "Usage.Total_Tokens"));

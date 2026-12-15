@@ -30,6 +30,8 @@ written. Scanning is synchronous and adds CPU work before each write returns; it
 and is ignored when Tokenomics is enabled or another processor is selected. Event streams count only a final usage record
 (an OpenAI-style chunk before `[DONE]`, Anthropic `message_delta`, or a terminal Responses event); a stream that ends early stays unknown.
 Anthropic Messages bodies use Anthropic counting even without a model label, and cache counters the selected rules would ignore leave usage unknown.
+With `ObserveRequestMetadata=true` and `TokenomicsEnable=false`, the explicit `Tokenomics` processor also reports Messages usage without requiring `ObservePassThroughUsage`.
+Input includes cache reads and writes; cached tokens are reads only. An output-only stream or a `message_start` without final output stays unknown on both events. Reporting does not alter admission settlement.
 `UsageAvailable` is true only for complete, valid input/output usage (including measured zero).
 These validity checks also apply with Tokenomics enabled; the observation switch does not disable them.
 Model-based normalization rejects invalid counters recognized by any provider map; a preferred or fallback schema cannot hide them.

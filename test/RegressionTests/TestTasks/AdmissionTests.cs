@@ -392,16 +392,7 @@ public sealed class AdmissionTests : IRegressionTestMetadata
                 rd.EventData["usage.output_tokens"] = "30";
             }
 
-            var context = (WorkerContext)RuntimeHelpers.GetUninitializedObject(typeof(WorkerContext));
-            typeof(WorkerContext).GetField("<Admission>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(context, controller);
-            typeof(WorkerContext).GetField("<StreamProcessorFactory>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!
-                .SetValue(context, new StreamProcessorFactory(NullLogger<StreamProcessorFactory>.Instance));
-            var worker = (ProxyWorker)RuntimeHelpers.GetUninitializedObject(typeof(ProxyWorker));
-            foreach (var (name, value) in new (string, object)[] {
-                ("_wrkCntxt", context), ("_options", options), ("_logger", NullLogger<ProxyRequestHandler>.Instance),
-                ("_lifecycleManager", new RequestLifecycleManager(NullLogger<RequestLifecycleManager>.Instance, Options.Create(options))),
-                ("_streamFlusher", new StreamFlusher(options)) })
-                typeof(ProxyWorker).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(worker, value);
+            var worker = CreateSettlementWorker(options, controller);
 
             using var response = new ProxyData {
                 StreamingProcessorName = StreamProcessorFactory.DEFAULT_PROCESSOR,
@@ -409,8 +400,7 @@ public sealed class AdmissionTests : IRegressionTestMetadata
                     Content = new StringContent("""{"usage":{"input_tokens":11,"output_tokens":4}}""", Encoding.UTF8, "application/json")
                 }
             };
-            await (Task)typeof(ProxyWorker).GetMethod("StreamResponseAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
-                .Invoke(worker, [rd, response])!;
+            await worker.WriteClientResponseAsync(rd, response);
             Assert.AreEqual(observe ? 11 : processorUsage ? 12 : 0, response.UsageStats!.InputTokens);
             Assert.AreEqual(observe || processorUsage ? "true" : "false", rd.EventData["Usage.Available"]);
             await controller.CompleteAsync(rd);
@@ -421,6 +411,66 @@ public sealed class AdmissionTests : IRegressionTestMetadata
         var on = await Run(true);
         Assert.AreEqual(processorUsage ? 42 : Estimate(Body("gpt-4o", 100), 100), off);
         Assert.AreEqual(off, on);
+    }
+
+    [TestMethod]
+    [DataRow("observe", "deployment-alias")]
+    [DataRow("enforce", "deployment-alias")]
+    [DataRow("observe", "claude-sonnet")]
+    [DataRow("enforce", "claude-sonnet")]
+    [RegressionTestCase("admission-control", "Explicit Messages reporting is isolated from admission", "Native processor fields must settle at the same counts and prices with metadata observation on or off.")]
+    public async Task ExplicitMessages_ReportsCacheInclusiveInputOnlyAfterSettlement(string mode, string model)
+    {
+        async Task<(long Tokens, decimal Usd, long UnpricedTokens)> Run(bool observe)
+        {
+            var prices = "\"priceUnit\":\"usdPerMillionTokens\",\"prices\":{\"" + model +
+                "\":{\"input\":10,\"cachedInput\":1,\"output\":100}},";
+            var (controller, ledger, _) = Create(mode, Policy(Scope(CallerA, model, "\"hourlyTokens\":100000"), prices: prices));
+            var options = new ProxyConfig { TokenomicsEnable = false, ObserveRequestMetadata = observe };
+            using var request = Request(CallerA, Body(model, 100));
+            request.EffectiveModel = request.ObservedModel = model;
+            request.OutputStream = new MemoryStream();
+            await controller.AdmitAsync(request);
+            await controller.BeforeDispatchAsync(request);
+            controller.EndAttempt(request, 200, true);
+
+            using var response = new ProxyData {
+                StreamingProcessorName = "Tokenomics",
+                BodyResponseMessage = new HttpResponseMessage(HttpStatusCode.OK) {
+                    Content = new StringContent("""{"type":"message","usage":{"input_tokens":25,"cache_read_input_tokens":10,"cache_creation_input_tokens":5,"output_tokens":15}}""",
+                        Encoding.UTF8, "application/json")
+                }
+            };
+            await CreateSettlementWorker(options, controller).WriteClientResponseAsync(request, response);
+            if (observe)
+            {
+                Assert.AreEqual(40, response.UsageStats!.InputTokens);
+                Assert.AreEqual(10, response.UsageStats.CachedTokens);
+                Assert.AreEqual("55", request.EventData["Usage.Total_Tokens"]);
+            }
+            await controller.CompleteAsync(request);
+            return Usage(ledger, CallerA, model);
+        }
+
+        var original = await Run(false);
+        Assert.AreEqual(model == "deployment-alias" ? 40L : 55L, original.Tokens);
+        Assert.AreEqual(model == "deployment-alias" ? 0.00175m : 0.00181m, original.Usd);
+        Assert.AreEqual(original, await Run(true));
+    }
+
+    private static ProxyWorker CreateSettlementWorker(ProxyConfig options, AdmissionController controller)
+    {
+        var context = (WorkerContext)RuntimeHelpers.GetUninitializedObject(typeof(WorkerContext));
+        typeof(WorkerContext).GetField("<Admission>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(context, controller);
+        typeof(WorkerContext).GetField("<StreamProcessorFactory>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(context, new StreamProcessorFactory(NullLogger<StreamProcessorFactory>.Instance));
+        var worker = (ProxyWorker)RuntimeHelpers.GetUninitializedObject(typeof(ProxyWorker));
+        foreach (var (name, value) in new (string, object)[] {
+            ("_wrkCntxt", context), ("_options", options), ("_logger", NullLogger<ProxyRequestHandler>.Instance),
+            ("_lifecycleManager", new RequestLifecycleManager(NullLogger<RequestLifecycleManager>.Instance, Options.Create(options))),
+            ("_streamFlusher", new StreamFlusher(options)) })
+            typeof(ProxyWorker).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(worker, value);
+        return worker;
     }
 
     [TestMethod]
