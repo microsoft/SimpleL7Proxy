@@ -10,9 +10,9 @@ Start SimpleL7Proxy, connect one backend, and confirm that a request reaches it.
 
 <a id="1-run"></a>
 
-## Which run path fits?
+## Deployment Scenario
 
-**Choose a hosted Azure deployment or a local deployment.** The local deployment guide covers all three local options: .NET source, a source-built Docker image, and a prebuilt Docker image.
+Choose **Azure deployment** or **Local deployment**, then select its link to follow the setup instructions.
 
 <table width="100%">
 <thead>
@@ -41,48 +41,30 @@ Start SimpleL7Proxy, connect one backend, and confirm that a request reaches it.
 </tbody>
 </table>
 
-## How do I start the proxy?
-
-<details>
-<summary><strong>Deploy to Azure</strong></summary>
-
-<a id="deploy-to-azure"></a>
-
-We'll deploy the proxy and CompanionApp to Azure Container Apps and end up with a URL for each service. **Use this path to run published images without building source.**
-
-1. Follow [Deploy to Azure Container Apps](container-apps.md), including its prerequisites, and select CompanionApp for deployment.
-2. Keep the proxy URL from the deployment output for verification and client requests.
-3. Open the CompanionApp URL to configure the proxy.
-
-> [!WARNING]
-> The deployment starts with proxy and CompanionApp authentication disabled. While the endpoints are accessible, unauthorized users can send requests or change configuration. Follow CompanionApp's authentication instructions and [secure the proxy](../how-to/configure-security.md) before sharing access; restrict access or stop the apps until those controls are in place.
-
-> [!TIP]
-> If deployment fails or your terminal disconnects, [check deployment status](../../deployment/README.md#check-deployment-status) before rerunning it. Azure can continue provisioning after the terminal closes.
-
-**Next:** [connect a backend](#2-connect), then [verify the request path](#3-verify) using your deployed proxy URL.
-
-</details>
-
-<details>
-<summary><strong>Local deployment</strong></summary>
-
-<a id="run-locally"></a>
-
-We'll start a proxy on your computer and confirm that its listener responds. **All three local run options are covered in the [local deployment guide](../getting-started-developer/README.md#which-local-run-option-should-i-choose): run source with .NET, build and run with Docker, or run the prebuilt Docker image.** Choose your option there and follow its prerequisites, run commands, and stop/rebuild instructions.
-
-> [!TIP]
-> If a source build reports `CS0246` for `IncomingAuthValidator` in `server.cs`, it cannot start the proxy. Use the prebuilt-image option while that source issue is unresolved; building the same checkout in Docker encounters the same compilation error.
-
-After the local guide's liveness check succeeds, return here. Without a backend, readiness can still return HTTP 503; connecting one is the next step.
-
-**Next:** [connect a backend](#2-connect), then [verify the request path](#3-verify) using your local host port.
-
-</details>
-
 <a id="2-connect"></a>
 
 ## How do I connect a backend?
+
+Need an endpoint first? [Get a model endpoint](get-an-endpoint.md) using the included LLM Simulator, Foundry, or APIM.
+
+There are three ways to add a backend.
+
+<table width="100%">
+<thead>
+<tr>
+<th width="33%">CompanionApp</th>
+<th width="34%">App Configuration</th>
+<th width="33%">Environment variables</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Use the interface to add a backend, enter its connection details, and save the configuration.</td>
+<td>Add the backend's connection settings directly to the proxy's configuration store, then trigger a refresh.</td>
+<td>Add the backend's connection settings to the proxy's startup environment, then restart the proxy.</td>
+</tr>
+</tbody>
+</table>
 
 **Choose a backend your proxy can reach, then configure its connection.** A real endpoint needs its own credentials; the simulator returns canned model responses without a model account.
 
