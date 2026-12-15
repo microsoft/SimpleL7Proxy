@@ -994,6 +994,145 @@ public sealed class TokenomicsReplayTests {
     }
 
     [TestMethod]
+    [DataRow(TokenomicsPeriod.Hourly, 60)]
+    [DataRow(TokenomicsPeriod.Daily, 24)]
+    [DataRow(TokenomicsPeriod.Monthly, 31)]
+    public async Task TrendBuckets_DistinguishEmptyFuturePartialUnknownAndCompleteBuckets(TokenomicsPeriod period, int columns) {
+        var culture = CultureInfo.InvariantCulture;
+        string At(int slot) => period switch {
+            TokenomicsPeriod.Hourly => FormattableString.Invariant($"2026-01-01T10:{slot:00}:30Z"),
+            TokenomicsPeriod.Daily => FormattableString.Invariant($"2026-01-01T{slot:00}:15:00Z"),
+            _ => FormattableString.Invariant($"2026-01-{slot:00}T06:00:00Z")
+        };
+        string Label(int slot) => period == TokenomicsPeriod.Monthly ? slot.ToString(culture) : slot.ToString("00", culture);
+        int Index(int slot) => period == TokenomicsPeriod.Monthly ? slot - 1 : slot;
+        var records = new[] {
+            Event("complete", "RequestOutcome", timestamp: At(5)),
+            Event("partial-known", "RequestOutcome", timestamp: At(7)),
+            UnknownUsageEvent("partial-unknown", At(7)),
+            UnknownUsageEvent("unknown-only", At(9)),
+            Event("latest", "RequestOutcome", timestamp: At(20))
+        };
+        using var store = new TokenomicsDashboardStore();
+        var clock = new ReplayClock();
+        using var replay = new TokenomicsEventReplay(TokenomicsReplayOptions.Parse(["--run", "events", WriteFile(string.Join("\n", records))]),
+            store, NullLogger<TokenomicsEventReplay>.Instance, clock);
+        await replay.StartAsync(CancellationToken.None);
+        await WaitUntil(() => clock.HasTimer);
+        clock.AdvanceSecond();
+        await replay.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var snapshot = store.GetSnapshot(period);
+        double Known((string Date, double InputNet, double Cached, double Output) point) => point.InputNet + point.Cached + point.Output;
+        Assert.AreEqual(columns, snapshot.Trend.Length);
+        CollectionAssert.AreEquivalent(new[] { Label(7), Label(9) }, snapshot.UnknownUsageBuckets.ToArray(),
+            "Only buckets with unknown-usage outcomes are flagged; empty and future buckets are not.");
+        Assert.AreEqual((1, 2), snapshot.UnknownUsageCounts[Label(7)]);
+        Assert.AreEqual((1, 1), snapshot.UnknownUsageCounts[Label(9)]);
+        Assert.AreEqual(120, Known(snapshot.Trend[Index(7)]), "A partial bucket keeps its known tokens.");
+        Assert.AreEqual(0, Known(snapshot.Trend[Index(9)]));
+        Assert.AreEqual(0, Known(snapshot.Trend[Index(6)]));
+        Assert.AreEqual(0, Known(snapshot.Trend[Index(22)]));
+        CollectionAssert.AreEqual(new[] { "150", "100", "50", "0" }, snapshot.TokenAxisTicks.ToArray());
+        Assert.AreEqual(150, snapshot.TokenAxisMaximum);
+        Assert.AreEqual("", snapshot.TokenAxisEmptyState);
+        Assert.AreEqual("360 (partial)", snapshot.TotalTokens);
+        Assert.AreEqual("3 of 5 outcomes have complete usage; unknown/partial usage is not zero.", snapshot.UsageCoverage);
+
+        var priced = (TokenomicsDashboardSnapshot)typeof(TokenomicsEventReplay)
+            .GetMethod("CreateSnapshot", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(replay, [period, DateTimeOffset.Parse(At(20), culture), new Dictionary<string, ModelTokenPricing> {
+                ["model"] = new() { Input = 1m, CachedInput = 0.1m, Output = 2m }
+            }, null])!;
+        int X(int slot) => (int)Math.Round((Index(slot) + 0.5) * 800 / columns);
+        var segments = priced.SpendSegments.Select(segment => segment.Select(point => point.X).ToArray()).ToArray();
+        Assert.AreEqual(3, segments.Length, "Spend breaks only at the two unknown-usage buckets and ends before future buckets.");
+        CollectionAssert.AreEqual(Enumerable.Range(period == TokenomicsPeriod.Monthly ? 1 : 0, period == TokenomicsPeriod.Monthly ? 6 : 7).Select(X).ToArray(), segments[0]);
+        CollectionAssert.AreEqual(new[] { X(8) }, segments[1]);
+        CollectionAssert.AreEqual(Enumerable.Range(10, 11).Select(X).ToArray(), segments[2]);
+        Assert.AreEqual(155, priced.SpendSegments[0].Single(point => point.X == X(6)).Y, "An empty past bucket is known zero spend.");
+        Assert.AreEqual(5, priced.SpendSegments[0].Single(point => point.X == X(5)).Y);
+        CollectionAssert.AreEqual(priced.SpendSegments.SelectMany(segment => segment).ToArray(), priced.SpendLine.ToArray());
+        Assert.IsFalse(priced.ConnectSpendPoints);
+        Assert.AreEqual(priced.TokenAxisTicks.Length, priced.SpendAxisTicks.Length, "Both axes share the same gridlines.");
+
+        foreach (var tab in new[] { "overview", "tokens" }) {
+            var rendered = RenderQuotaBudgetWidget(priced, tab);
+            Assert.AreEqual(2, Count(rendered, "class=\"trend-unknown\""), tab);
+            Assert.AreEqual(3, Count(rendered, "class=\"trend-bar\""), $"{tab}: empty, future and all-unknown buckets draw no bar.");
+            StringAssert.Contains(rendered, "title=\"1 of 2 outcomes have unknown usage\"");
+            StringAssert.Contains(rendered, "title=\"1 of 1 outcomes have unknown usage\"");
+            Assert.IsFalse(rendered.Contains("[Unknown]", StringComparison.Ordinal), $"{tab}: the old wide text marker is gone.");
+            foreach (var tick in new[] { "150", "100", "50", "0" }) StringAssert.Contains(rendered, $"[{tick}]");
+            StringAssert.Contains(rendered, "--trend-grid-steps: 3", $"{tab}: gridlines follow the four token ticks.");
+        }
+        Assert.AreEqual(2, Count(RenderQuotaBudgetWidget(priced, "overview"), "<polyline"), "Single-point runs draw a marker only.");
+        Assert.AreEqual(2, Count(RenderQuotaBudgetWidget(priced, "spend"), "<polyline"));
+    }
+
+    [TestMethod]
+    public async Task TrendBuckets_WithoutKnownUsage_ShowIndicatorsAndEmptyStateInsteadOfZeroTicks() {
+        var cases = new[] {
+            (Records: new[] { UnknownUsageEvent("a", "2026-01-01T10:05:00Z"), UnknownUsageEvent("b", "2026-01-01T10:09:00Z") },
+                State: "No known token usage in this window", Unknown: 2, Total: "Unknown"),
+            (Records: new[] { Event("zero", "RequestOutcome", input: "0", cached: "0", output: "0", timestamp: "2026-01-01T10:05:00Z") },
+                State: "No tokens recorded in this window", Unknown: 0, Total: "0")
+        };
+        foreach (var testCase in cases) {
+            using var store = new TokenomicsDashboardStore();
+            var clock = new ReplayClock();
+            using var replay = new TokenomicsEventReplay(
+                TokenomicsReplayOptions.Parse(["--run", "events", WriteFile(string.Join("\n", testCase.Records))]),
+                store, NullLogger<TokenomicsEventReplay>.Instance, clock);
+            await replay.StartAsync(CancellationToken.None);
+            await WaitUntil(() => clock.HasTimer);
+            clock.AdvanceSecond();
+            await replay.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var snapshot = store.GetSnapshot(TokenomicsPeriod.Hourly);
+            Assert.IsTrue(snapshot.TokenAxisTicks.IsEmpty, testCase.State);
+            Assert.AreEqual(testCase.State, snapshot.TokenAxisEmptyState);
+            Assert.AreEqual(1, snapshot.TokenAxisMaximum);
+            Assert.AreEqual(testCase.Unknown, snapshot.UnknownUsageBuckets.Count);
+            Assert.AreEqual(testCase.Total, snapshot.TotalTokens, "Unknown usage is never reported as zero.");
+            foreach (var tab in new[] { "overview", "tokens" }) {
+                var rendered = RenderQuotaBudgetWidget(snapshot, tab);
+                Assert.AreEqual(testCase.Unknown, Count(rendered, "class=\"trend-unknown\""), tab);
+                Assert.AreEqual(0, Count(rendered, "class=\"trend-bar\""), tab);
+                StringAssert.Contains(rendered, $"[{testCase.State}]");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TokenAxis_UsesDistinctNiceStepsAndOmitsTicksWithoutKnownUsage() {
+        void Check(double knownMaximum, double axisMaximum, params string[] ticks) {
+            var axis = TokenomicsEventReplay.CreateTokenAxis(knownMaximum);
+            Assert.AreEqual(axisMaximum, axis.Maximum, knownMaximum.ToString(CultureInfo.InvariantCulture));
+            CollectionAssert.AreEqual(ticks, axis.Ticks.ToArray(), knownMaximum.ToString(CultureInfo.InvariantCulture));
+        }
+        Check(0, 1);
+        Check(-5, 1);
+        Check(double.NaN, 1);
+        Check(1, 1, "1", "0");
+        Check(3, 3, "3", "2", "1", "0");
+        Check(7, 8, "8", "6", "4", "2", "0");
+        Check(120, 150, "150", "100", "50", "0");
+        Check(1_000, 1_000, "1K", "500", "0");
+        Check(1_234_567, 1_500_000, "1.5M", "1M", "500K", "0");
+        Check(8_000_000, 8_000_000, "8M", "6M", "4M", "2M", "0");
+        Check(3_200_000_000, 4_000_000_000, "4B", "3B", "2B", "1B", "0");
+        foreach (var maximum in Enumerable.Range(1, 2_000).Select(value => (double)value)
+            .Concat(new[] { 12_345d, 99_999d, 250_001d, 7_654_321d, 987_654_321d })) {
+            var axis = TokenomicsEventReplay.CreateTokenAxis(maximum);
+            Assert.IsTrue(axis.Maximum >= maximum, $"{maximum}");
+            Assert.IsTrue(axis.Ticks.Length is >= 2 and <= 5, $"{maximum}");
+            Assert.AreEqual(axis.Ticks.Length, axis.Ticks.Distinct(StringComparer.Ordinal).Count(), $"{maximum}: {string.Join(",", axis.Ticks)}");
+            Assert.AreEqual("0", axis.Ticks[^1]);
+        }
+    }
+
+    [TestMethod]
     public async Task NormalStore_ContinuesOneSecondSyntheticUpdates() {
         using var store = new TokenomicsDashboardStore();
         var initial = store.GetSnapshot();
@@ -1010,6 +1149,42 @@ public sealed class TokenomicsReplayTests {
 
     private static string Metric(TokenomicsDashboardStore store, string name) =>
         store.GetSnapshot().Metrics.Single(metric => metric.Name == name).Value;
+
+    private static string UnknownUsageEvent(string mid, string timestamp) {
+        var fields = JsonSerializer.Deserialize<Dictionary<string, string>>(Event(mid, "RequestOutcome", timestamp: timestamp))!;
+        fields["UsageAvailable"] = "false";
+        fields.Remove("InputTokens");
+        fields.Remove("OutputTokens");
+        fields.Remove("CachedTokens");
+        return JsonSerializer.Serialize(fields);
+    }
+
+    private static int Count(string text, string value) {
+        var count = 0;
+        for (var index = text.IndexOf(value, StringComparison.Ordinal); index >= 0; index = text.IndexOf(value, index + value.Length, StringComparison.Ordinal)) count++;
+        return count;
+    }
+
+    /// <summary>Flattens compiled Razor frames into element, attribute and [text] tokens without starting a renderer.</summary>
+    private static string RenderQuotaBudgetWidget(TokenomicsDashboardSnapshot snapshot, string tab) {
+        var widget = new CompanionApp.Components.Widgets.Tokenomics.TokenomicsQuotaBudgetWidget();
+        Microsoft.AspNetCore.Components.ParameterView.FromDictionary(new Dictionary<string, object?> {
+            ["Snapshot"] = snapshot, ["SelectedTab"] = tab
+        }).SetParameterProperties(widget);
+        using var builder = new Microsoft.AspNetCore.Components.Rendering.RenderTreeBuilder();
+        typeof(CompanionApp.Components.Widgets.Tokenomics.TokenomicsQuotaBudgetWidget)
+            .GetMethod("BuildRenderTree", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(widget, [builder]);
+#pragma warning disable BL0006 // Inspect the compiled Razor output without starting an interactive server.
+        var frames = builder.GetFrames();
+        return string.Concat(frames.Array.Take(frames.Count).Select(frame => frame.FrameType switch {
+            Microsoft.AspNetCore.Components.RenderTree.RenderTreeFrameType.Element => $"<{frame.ElementName}",
+            Microsoft.AspNetCore.Components.RenderTree.RenderTreeFrameType.Attribute => $" {frame.AttributeName}=\"{frame.AttributeValue}\"",
+            Microsoft.AspNetCore.Components.RenderTree.RenderTreeFrameType.Text => $"[{frame.TextContent}]",
+            Microsoft.AspNetCore.Components.RenderTree.RenderTreeFrameType.Markup => frame.MarkupContent,
+            _ => ""
+        }));
+#pragma warning restore BL0006
+    }
 
     private static string Event(string mid, string kind, string status = "200", string input = "100", string cached = "25",
         string action = "Throttle", string timestamp = "2026-01-01T00:00:00Z", string user = "user", string tenant = "tenant", string model = "model", string output = "20", string effectiveModel = "") =>
