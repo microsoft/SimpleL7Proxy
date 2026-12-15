@@ -43,7 +43,7 @@ Choose **Azure deployment** or **Local deployment**, then select its link to fol
 
 <a id="2-connect"></a>
 
-## How do I connect a backend?
+## Connect a backend
 
 Need an endpoint first? [Get a model endpoint](get-an-endpoint.md) using the included LLM Simulator, Foundry, or APIM.
 
@@ -63,27 +63,38 @@ There are three ways to add a backend.
 <td>Add the backend's connection settings directly to the proxy's configuration store, then trigger a refresh.</td>
 <td>Add the backend's connection settings to the proxy's startup environment, then restart the proxy.</td>
 </tr>
+<tr>
+<td><a href="companionapp-add-host.md">Add a host in CompanionApp</a></td>
+<td><a href="../how-to/configure-app-configuration.md">Update App Configuration</a></td>
+<td><a href="../reference/backend-hosts.md">Configure host environment variables</a></td>
+</tr>
 </tbody>
 </table>
 
-**Choose a backend your proxy can reach, then configure its connection.** A real endpoint needs its own credentials; the simulator returns canned model responses without a model account.
-
-| Backend | Connection guide |
-|---|---|
-| Azure OpenAI or a supported Azure AI Foundry endpoint | [Connect an endpoint](connect-endpoint.md) with its required authentication. |
-| APIM in front of model endpoints | [Connect APIM](connect-apim.md) with gateway authentication and a working probe operation. |
-| No model endpoint yet | [Use the LLM Simulator](connect-llm-simulator.md); for an Azure proxy, use a simulator URL reachable from Azure rather than your computer's localhost. |
-
-With **CompanionApp**, connect to the proxy's [App Configuration store and label](../../src/CompanionApp/configuration.md#configuration-prerequisites), [add a host](companionapp-add-host.md), then [assign models and APIs](companionapp-model-routing.md) and save the configuration. You can also [set up CompanionApp](../../src/CompanionApp/readme.md#set-up-companionapp) separately for a local proxy.
-
-With **environment variables**, use the values from your connection guide. For a source run, export them in the proxy terminal before restarting. For Docker, export the host variable in your shell, then add it to the run command, for example `--env Host1`. Changing a shell variable does not update an existing container; create a new container with the updated environment.
-
-> [!TIP]
-> If a backend setting has no effect, confirm the proxy reads the store and exact label you updated. App Configuration can override environment values; see [configuration precedence](../reference/configuration.md). Inside a container, `localhost` refers to that container, not your computer.
-
 <a id="3-verify"></a>
 
-## How do I know it worked?
+## Test the backend connection
+
+Choose CompanionApp or curl to send a request through the proxy and test the backend connection.
+
+<table width="100%">
+<thead>
+<tr>
+<th width="50%">CompanionApp</th>
+<th width="50%">curl</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Use Investigator to select a model and API, send a prompt, and review the response status and duration.</td>
+<td>Use the terminal to check proxy health, send a model request, and inspect the response and headers.</td>
+</tr>
+<tr>
+<td><a href="companionapp-investigator.md">Test with Investigator</a></td>
+<td><a href="verify.md">Test with curl</a></td>
+</tr>
+</tbody>
+</table>
 
 We'll check the proxy's health, then send a request to the backend you connected. **Liveness confirms that the listener responds; the expected model response confirms forwarding.**
 
