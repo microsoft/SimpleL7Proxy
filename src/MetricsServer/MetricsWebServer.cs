@@ -11,8 +11,8 @@ using Microsoft.Extensions.Logging;
 namespace MetricsServer;
 
 /// <summary>
-/// Hosts the Kestrel web server for the metrics service, answers container probes, and runs the
-/// maintenance loop. Data request handling is delegated to <see cref="MetricsHttpServer"/>.
+/// Hosts the loopback-only Kestrel web server for the metrics service, answers container probes,
+/// and runs the maintenance loop. Data request handling is delegated to <see cref="MetricsHttpServer"/>.
 /// </summary>
 public sealed class MetricsWebServer : BackgroundService
 {
@@ -54,7 +54,8 @@ public sealed class MetricsWebServer : BackgroundService
 
         builder.WebHost.ConfigureKestrel(options =>
         {
-            options.ListenAnyIP(_options.Port);
+            // Loopback only: the API is unauthenticated and serves callers in the same network namespace.
+            options.ListenLocalhost(_options.Port);
             options.AddServerHeader = false;
             options.Limits.MaxConcurrentConnections = 100000;  // Allow high concurrency for benchmarks
             options.Limits.MaxConcurrentUpgradedConnections = 100000;
@@ -77,7 +78,7 @@ public sealed class MetricsWebServer : BackgroundService
         _app.Run(HandleRequestAsync);
 
         _logger.LogInformation(
-            "Metrics server {Version} starting on port {Port} (bucket {BucketSeconds}s x {BucketCount}, max series {MaxSeries}, app insights {AppInsights})",
+            "Metrics server {Version} starting on loopback port {Port} (bucket {BucketSeconds}s x {BucketCount}, max series {MaxSeries}, app insights {AppInsights})",
             Constants.VERSION,
             _options.Port,
             _options.BucketSeconds,

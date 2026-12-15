@@ -3,12 +3,15 @@
 In-memory rollup metrics server for SimpleL7Proxy services. Other services POST rollup counters; operators and services query rolled up status per user and per model.
 
 **TL;DR**
-- Run it: `dotnet run --project src/MetricsServer` (listens on port 9100).
+- Run it: `dotnet run --project src/MetricsServer` (listens on loopback port 9100 only).
 - Send rollups: `POST /metrics/rollup` with one record, a JSON array, or `{"records":[...]}`.
 - Query status: `GET /metrics/status?user=alice&model=gpt-4o&window=300`.
 
 > [!IMPORTANT]
 > Data is kept in memory only. Nothing is persisted, and all counters are lost on restart.
+
+> [!WARNING]
+> **The server has no authentication, so it accepts connections on loopback only (`127.0.0.1` and `::1`).** Run it in the same network namespace as its callers, for example as a sidecar of the proxy. Ingress, published container ports, and probes sent to the container or pod IP cannot reach it.
 
 ## Units used in this doc
 
@@ -18,7 +21,7 @@ Durations are seconds unless the name ends in `Ms` (milliseconds). Timestamps ar
 
 | Environment variable | Default | Units | Description |
 | --- | --- | --- | --- |
-| `METRICSSERVER_PORT` | `9100` | port | TCP port Kestrel listens on. |
+| `METRICSSERVER_PORT` | `9100` | port | TCP port Kestrel listens on, on the loopback interfaces only. |
 | `METRICSSERVER_BUCKET_SECONDS` | `60` | seconds | Width of one rollup bucket. |
 | `METRICSSERVER_BUCKET_COUNT` | `60` | buckets | Buckets retained per user/model series. |
 | `METRICSSERVER_MAX_SERIES` | `100000` | series | Cap on distinct user/model pairs held in memory. |
@@ -158,7 +161,8 @@ dotnet run --project src/MetricsServer
 ```bash
 cd src
 docker build -f MetricsServer/Dockerfile -t metricsserver:v1.0.0 .
-docker run -p 9100:9100 metricsserver:v1.0.0
+# Join the caller's network namespace; a published port (-p) cannot reach a loopback listener.
+docker run --network container:<proxy-container> metricsserver:v1.0.0
 ```
 
 `build.sh` builds the image, tags it with the version from `Constants.cs`, and pushes it to ACR. Set `ACR` (and optionally `ACRGROUP`) first, or let the script source `deployment/proxy-with-sidecar/deploy.parameters.sh`:
@@ -177,3 +181,4 @@ export ACR=myregistry
 | `status` stays `unknown` | No requests matched the window | Widen `window`, or confirm the `user`/`model` spelling with `/metrics/users` and `/metrics/models` |
 | Counters reset unexpectedly | Process restarted | Data is in memory only; check container restarts |
 | `400 Invalid JSON payload` | Malformed body | Validate the JSON and `Content-Type: application/json` |
+| Connection refused from another container, host, ingress, or probe | The server listens on loopback only | Run it in the caller's network namespace and call `http://127.0.0.1:9100` |

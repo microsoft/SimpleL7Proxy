@@ -1,6 +1,9 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
@@ -130,6 +133,119 @@ public sealed class MetricsServerBenchmarkTests : IRegressionTestMetadata
         Assert.AreEqual(30d, roundTrip.HourlyAvgLatencyMs);
         Assert.AreEqual(0.5m, roundTrip.HourlyUserBudget);
         Assert.AreEqual(1m, roundTrip.HourlyModelBudget);
+    }
+
+    [TestMethod]
+    [TestCategory("Metrics")]
+    [TestCategory("Integration")]
+    public async Task MetricsWebServer_AcceptsLoopbackConnectionsOnly()
+    {
+        var nonLoopbackAddress = await FindConnectableNonLoopbackAddressAsync();
+        if (nonLoopbackAddress is null)
+        {
+            Assert.Inconclusive("No non-loopback IPv4 address on this machine accepts local connections.");
+            return;
+        }
+
+        var options = new MetricsServer.MetricsOptions { Port = GetAvailablePort() };
+        var store = new MetricsServer.TokenomicsMetricsStore();
+        using var processor = new MetricsServer.TokenomicsRollupProcessor(store);
+        using var handler = new MetricsServer.MetricsHttpServer(
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<MetricsServer.MetricsHttpServer>.Instance,
+            options, new MetricsServer.MetricsStore(options), processor, store);
+        using var server = new MetricsServer.MetricsWebServer(
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<MetricsServer.MetricsWebServer>.Instance,
+            options, handler);
+        await server.StartAsync(CancellationToken.None);
+        try
+        {
+            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+            var deadline = DateTime.UtcNow.AddSeconds(15);
+            HttpResponseMessage? health = null;
+            while (health is null)
+            {
+                Assert.IsFalse(server.ExecuteTask?.IsFaulted ?? false, server.ExecuteTask?.Exception?.ToString());
+                try
+                {
+                    health = await client.GetAsync($"http://127.0.0.1:{options.Port}/health");
+                }
+                catch (HttpRequestException) when (DateTime.UtcNow < deadline)
+                {
+                    await Task.Delay(100);
+                }
+            }
+
+            using (health)
+            {
+                Assert.AreEqual(HttpStatusCode.OK, health.StatusCode);
+                Assert.AreEqual("OK\n", await health.Content.ReadAsStringAsync());
+            }
+
+            Assert.IsFalse(
+                await CanConnectAsync(nonLoopbackAddress, options.Port),
+                $"MetricsServer accepted a connection on non-loopback address {nonLoopbackAddress}.");
+        }
+        finally
+        {
+            await server.StopAsync(CancellationToken.None);
+        }
+    }
+
+    private static async Task<IPAddress?> FindConnectableNonLoopbackAddressAsync()
+    {
+        var candidates = NetworkInterface.GetAllNetworkInterfaces()
+            .Where(nic => nic.OperationalStatus == OperationalStatus.Up
+                && nic.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+            .SelectMany(nic => nic.GetIPProperties().UnicastAddresses)
+            .Select(unicast => unicast.Address)
+            .Where(address => address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(address));
+
+        foreach (var address in candidates)
+        {
+            var control = new TcpListener(address, 0);
+            try
+            {
+                control.Start();
+                if (await CanConnectAsync(address, ((IPEndPoint)control.LocalEndpoint).Port))
+                {
+                    return address;
+                }
+            }
+            catch (SocketException)
+            {
+                // This address cannot host a listener here; try the next one.
+            }
+            finally
+            {
+                control.Stop();
+            }
+        }
+
+        return null;
+    }
+
+    private static async Task<bool> CanConnectAsync(IPAddress address, int port)
+    {
+        using var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        try
+        {
+            await socket.ConnectAsync(new IPEndPoint(address, port), timeout.Token);
+            return true;
+        }
+        catch (Exception ex) when (ex is SocketException or OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
+    private static int GetAvailablePort()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        return port;
     }
 
     [TestMethod]
