@@ -25,6 +25,13 @@ public class EventHubClient : IEventClient, IHostedService, IDisposable
         IOptions<ProxyConfig> options, 
         ILogger<EventHubClient> logger,
         DefaultCredential defaultCredential)
+        : this(composite, options, logger, defaultCredential, null)
+    {
+    }
+
+    internal EventHubClient(CompositeEventClient composite, IOptions<ProxyConfig> options,
+        ILogger<EventHubClient> logger, DefaultCredential defaultCredential,
+        IBatchMessageTransport<EventDataBatch, BatchMessageEnvelope>? batchTransport)
     {
         var BackendOptions = options?.Value ?? throw new ArgumentNullException(nameof(options));
         ArgumentNullException.ThrowIfNull(defaultCredential);
@@ -43,7 +50,7 @@ public class EventHubClient : IEventClient, IHostedService, IDisposable
 
         if (_config is not null)
         {
-            var transport = new EventHubBatchTransport(_config, defaultCredential, _logger);
+            var transport = batchTransport ?? new EventHubBatchTransport(_config, defaultCredential, _logger);
             _transport = transport;
             _pump = new BatchMessagePump<EventDataBatch, BatchMessageEnvelope>(
                 destination: DefaultDestination,
@@ -56,6 +63,7 @@ public class EventHubClient : IEventClient, IHostedService, IDisposable
                     FlushInterval = TimeSpan.FromSeconds(2),
                     WaitThreshold = BackendOptions.MaxUndrainedEvents / 4,
                     ShutdownDrainTimeout = TimeSpan.FromSeconds(30),
+                    RecoveryLogger = _logger,
                 });
         }
     }
@@ -66,7 +74,7 @@ public class EventHubClient : IEventClient, IHostedService, IDisposable
 
     public bool IsHealthy()
     {
-        return _pump is not null && _pump.IsRunning && ReconnectCount == 0 && !_pump.IsShuttingDown;
+        return _pump is { IsRunning: true, IsRecovering: false, IsShuttingDown: false };
     }
 
     public void BeginShutdown()
@@ -87,19 +95,20 @@ public class EventHubClient : IEventClient, IHostedService, IDisposable
             return;
         }
 
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(_config.StartupSeconds));
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cts.CancelAfter(TimeSpan.FromSeconds(_config.StartupSeconds));
         try {
-            await _pump.StartAsync(cts.Token).ConfigureAwait(false);
+            await _pump.StartAsync(cancellationToken, cts.Token).ConfigureAwait(false);
             
             _composite.Add(this);
             var ConnString = string.IsNullOrEmpty(_config.ConnectionString) ? "Not Set" : "Set";
             _logger.LogInformation("[EVENTHB] ✓ EventHub Client started: ConnectionString: {ConnString}, Name: {EventHubName}, Namespace: {EventHubNamespace}", ConnString, _config.EventHubName, _config.EventHubNamespace);
         }
-        catch (OperationCanceledException) {
-            _logger.LogError("EventHubClient setup timed out after {Seconds} seconds. EventHub logging will be disabled.", _config.StartupSeconds);
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) {
+            _logger.LogError("EventHubClient setup timed out before the writer started.");
         }
-        catch (Exception ex) {
-            _logger.LogError(ex, "Failed to setup EventHubClient. EventHub logging will be disabled.");
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested) {
+            _logger.LogError("Failed to start EventHubClient ({ErrorType}).", ex.GetType().Name);
         }
     }
 
@@ -144,13 +153,15 @@ public class EventHubClient : IEventClient, IHostedService, IDisposable
         {
             await _transport.CloseAsync(cancellationToken).ConfigureAwait(false);
         }
-        catch
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
+            _logger.LogWarning("EventHubClient: close before reconnect failed ({ErrorType}).", ex.GetType().Name);
         }
 
         Interlocked.Exchange(ref ReconnectCount, 0);
 
-        for (int attempt = 1; attempt <= _config.MaxReconnectAttempts; attempt++)
+        var maxAttempts = Math.Max(1, _config.MaxReconnectAttempts);
+        for (int attempt = 1; attempt <= maxAttempts; attempt++)
         {
             Interlocked.Increment(ref ReconnectCount);
             try
@@ -161,14 +172,17 @@ public class EventHubClient : IEventClient, IHostedService, IDisposable
                 Interlocked.Exchange(ref ReconnectCount, 0);
                 return batch;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
-                _logger.LogWarning(ex, "EventHubClient: Reconnect attempt {Attempt} failed.", attempt);
-                await Task.Delay(500 * attempt, cancellationToken).ConfigureAwait(false);
+                _logger.LogWarning("EventHubClient: Reconnect attempt {Attempt} failed ({ErrorType}).", attempt, ex.GetType().Name);
+                if (attempt < maxAttempts)
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(8000L, 500L * attempt)), cancellationToken).ConfigureAwait(false);
+                }
             }
         }
 
-        throw new Exception("EventHubClient: Failed to reconnect after multiple attempts.");
+        throw new InvalidOperationException("EventHubClient: reconnect attempts exhausted.");
     }
 
     protected virtual void Dispose(bool disposing)
