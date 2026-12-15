@@ -1649,15 +1649,37 @@ public class ProxyWorker : IConfigChangeSubscriber
                 }
                 finally
                 {
+                    // Settlement must see the original processor fields, not the reporting projection.
+                    if (!_options.TokenomicsEnable && _options.ObserveRequestMetadata &&
+                        processor is TokenomicsProcessor tokenomics &&
+                        tokenomics.GetObservedAnthropicUsage(request.ObservedModel) is { } messages)
+                    {
+                        // Replace native counters as a set, including any partial or conflicting aliases.
+                        request.EventData.TryRemove("Usage.Input_Tokens", out _);
+                        request.EventData.TryRemove("Usage.Output_Tokens", out _);
+                        request.EventData.TryRemove("Usage.Input_Tokens_Details.Cached_Tokens", out _);
+                        request.EventData.TryRemove("Usage.Prompt_Tokens_Details.Cached_Tokens", out _);
+                        if (!messages.UsageAvailable)
+                        {
+                            request.EventData.TryRemove("Usage.Prompt_Tokens", out _);
+                            request.EventData.TryRemove("Usage.Completion_Tokens", out _);
+                            request.EventData.TryRemove("Usage.Total_Tokens", out _);
+                            request.EventData.TryRemove("Usage.Cached_Tokens", out _);
+                        }
+                        observedUsage = messages;
+                    }
                     if (observedUsage is not null)
                     {
                         pr.UsageStats = observedUsage;
-                        request.EventData["Usage.Prompt_Tokens"] = observedUsage.InputTokens.ToString(CultureInfo.InvariantCulture);
-                        request.EventData["Usage.Completion_Tokens"] = observedUsage.OutputTokens.ToString(CultureInfo.InvariantCulture);
-                        request.EventData["Usage.Total_Tokens"] = observedUsage.TotalTokens.ToString(CultureInfo.InvariantCulture);
-                        request.EventData["Usage.Cached_Tokens"] = observedUsage.CachedTokens.ToString(CultureInfo.InvariantCulture);
-                        request.EventData["UsageAvailable"] = "true";
-                        request.EventData["Usage.Available"] = "true";
+                        request.EventData["UsageAvailable"] = observedUsage.UsageAvailable ? "true" : "false";
+                        request.EventData["Usage.Available"] = request.EventData["UsageAvailable"];
+                        if (observedUsage.UsageAvailable)
+                        {
+                            request.EventData["Usage.Prompt_Tokens"] = observedUsage.InputTokens.ToString(CultureInfo.InvariantCulture);
+                            request.EventData["Usage.Completion_Tokens"] = observedUsage.OutputTokens.ToString(CultureInfo.InvariantCulture);
+                            request.EventData["Usage.Total_Tokens"] = observedUsage.TotalTokens.ToString(CultureInfo.InvariantCulture);
+                            request.EventData["Usage.Cached_Tokens"] = observedUsage.CachedTokens.ToString(CultureInfo.InvariantCulture);
+                        }
                     }
                 }
                 

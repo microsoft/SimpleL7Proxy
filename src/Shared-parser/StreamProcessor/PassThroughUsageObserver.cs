@@ -175,10 +175,15 @@ public sealed class PassThroughUsageObserver
             return new LLMStats();
         }
 
-        var usage = LLMHandler.PopulateUsage(model ?? string.Empty, fields);
         var anthropicMessages = _serverSentEvents
             ? _anthropicEvents
             : string.Equals(_scanner.RootType, "message", StringComparison.Ordinal);
+        return NormalizeUsage(model, fields, anthropicMessages);
+    }
+
+    internal static LLMStats NormalizeUsage(string? model, Dictionary<string, string> fields, bool anthropicMessages)
+    {
+        var usage = LLMHandler.PopulateUsage(model ?? string.Empty, fields);
         if (usage.UsageAvailable && anthropicMessages && usage.Provider != UsageProvider.Anthropic)
         {
             // The wire format, not the model label, decides how Anthropic cache counters add to input.
@@ -463,7 +468,7 @@ public sealed class PassThroughUsageObserver
         _finalUsage = true;
     }
 
-    private static bool StoreMaximum(Dictionary<string, string> fields, string path, string value)
+    internal static bool StoreMaximum(Dictionary<string, string> fields, string path, string value)
     {
         if (fields.TryGetValue(path, out var existing))
         {
