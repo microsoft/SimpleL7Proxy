@@ -6,15 +6,18 @@ using System.Text.Json;
 using Microsoft.ApplicationInsights;
 using Microsoft.ApplicationInsights.Channel;
 using Microsoft.ApplicationInsights.Extensibility;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
 using Shared.Auth;
+using SimpleL7Proxy.Backend;
 using SimpleL7Proxy.Config;
 using SimpleL7Proxy.Events;
 using SimpleL7Proxy.Proxy;
+using SimpleL7Proxy.Test.CircuitBreakerRegression;
 using SimpleL7Proxy.Tokenomics;
 
 namespace SimpleL7Proxy.Test;
@@ -165,6 +168,73 @@ public sealed class EventExportPrivacyTests {
     }
 
     [TestMethod]
+    public void BackendHealthExportsLabelledRowsOnlyWhenEnabled() {
+        HostConfig[] configs = [
+            new("host=https://primary.example.test;mode=direct", configKey: "Host1"),
+            new("host=https://secondary.example.test;mode=direct", configKey: "Host-secondary.example.test"),
+            new("host=https://third.example.test;mode=direct", configKey: $"https://third.example.test/{Marker}"),
+            new("host=https://fourth.example.test;mode=direct")
+        ];
+        string[] baseline = ["Type", "Method", "Status", "Duration", "Ver", "ActiveHostsCount"];
+
+        var off = ExportBackendStatus(new ProxyConfig(), configs, out var offLogger);
+        CollectionAssert.AreEquivalent(baseline, off.Keys.ToArray());
+        Assert.AreEqual("S7P-Backend", off["Type"]);
+        Assert.AreEqual("0", off["ActiveHostsCount"]);
+        Assert.IsFalse(offLogger.Entries.Any(entry => entry.Level >= LogLevel.Warning));
+
+        var on = ExportBackendStatus(new ProxyConfig { EventBackendHostLabels = true }, configs, out var logger);
+        string[] fields = ["Host", "Status", "Latency", "SuccessRate", "Calls", "Errors"];
+        CollectionAssert.AreEquivalent(baseline.Concat(["LoadBalanceMode", "SuccessRate"])
+            .Concat(Enumerable.Range(1, 4).SelectMany(row => fields.Select(field => $"{row}-{field}"))).ToArray(), on.Keys.ToArray());
+        CollectionAssert.AreEqual(new[] { "Host1", "host-2", "host-3", "host-4" },
+            Enumerable.Range(1, 4).Select(row => on[$"{row}-Host"]).ToArray());
+        Assert.AreEqual("latency", on["LoadBalanceMode"]);
+        Assert.AreEqual("0.8", on["SuccessRate"]);
+        for (var row = 1; row <= 4; row++) {
+            Assert.AreEqual("Active", on[$"{row}-Status"]);
+            Assert.AreEqual("0", on[$"{row}-Latency"]);
+            Assert.AreEqual("100", on[$"{row}-SuccessRate"]);
+            Assert.AreEqual("0", on[$"{row}-Calls"]);
+            Assert.AreEqual("0", on[$"{row}-Errors"]);
+        }
+        foreach (var value in on.Values)
+            Assert.IsFalse(value.Contains("example.test") || value.Contains("://") || value.Contains(Marker), value);
+        Assert.AreEqual(2, logger.Entries.Count(entry => entry.Level == LogLevel.Warning), "Each rejected key is logged once, across two reports.");
+        foreach (var entry in logger.Entries)
+            Assert.IsFalse(entry.Text.Contains("example.test") || entry.Text.Contains(Marker), entry.Text);
+    }
+
+    [TestMethod]
+    public void BackendHealthProjectionRequiresALabelPerRowAndIgnoresLabelsWhenDisabled() {
+        var source = new ProxyEvent {
+            Type = EventType.Backend, ["ActiveHostsCount"] = "2", ["LoadBalanceMode"] = Marker, ["SuccessRate"] = "80",
+            ["1-Label"] = "Host1", ["1-Host"] = $"Direct backend | No Auth | https://{Marker}.example.test", ["1-Status"] = "✓ Active",
+            ["1-Latency"] = "12.5", ["1-SuccessRate"] = "99.5", ["1-Calls"] = "3", ["1-Errors"] = "1", ["1-Average"] = "4",
+            ["2-Label"] = $"https://{Marker}.example.test/", ["2-Host"] = Marker, ["2-Status"] = "✗ Below threshold", ["2-Calls"] = "1",
+            ["3-Label"] = "Host3", ["3-Status"] = Marker, ["3-Latency"] = "NaN", ["3-SuccessRate"] = "101", ["3-Calls"] = "-1", ["3-Errors"] = "1.5",
+            ["4-Status"] = "✓ Active", ["01-Label"] = "Host9", ["01-Status"] = "✓ Active"
+        };
+        var expected = new Dictionary<string, string> {
+            ["Type"] = "S7P-Backend", ["Method"] = "GET", ["Status"] = "0", ["Duration"] = "0", ["Ver"] = Constants.VERSION,
+            ["ActiveHostsCount"] = "2", ["1-Host"] = "Host1", ["1-Status"] = "Active", ["1-Latency"] = "12.5",
+            ["1-SuccessRate"] = "99.5", ["1-Calls"] = "3", ["1-Errors"] = "1", ["3-Host"] = "Host3"
+        };
+        var enabled = new EventExportPolicy(new() { EventBackendHostLabels = true });
+        CollectionAssert.AreEquivalent(expected.ToArray(), enabled.Project(source).ToArray());
+
+        var withoutLabels = new ProxyEvent(source);
+        foreach (var key in source.Keys.Where(key => key.EndsWith("-Label", StringComparison.Ordinal)))
+            withoutLabels.TryRemove(key, out _);
+        var disabled = new EventExportPolicy(new ProxyConfig()).Project(source);
+        CollectionAssert.AreEquivalent(new EventExportPolicy(new ProxyConfig()).Project(withoutLabels).ToArray(), disabled.ToArray());
+        CollectionAssert.AreEquivalent(new[] { "Type", "Method", "Status", "Duration", "Ver", "ActiveHostsCount" }, disabled.Keys.ToArray());
+
+        var request = enabled.Project(new ProxyEvent(source) { Type = EventType.ProxyRequest });
+        Assert.IsFalse(request.Keys.Any(key => key.StartsWith("1-", StringComparison.Ordinal) || key == "LoadBalanceMode"));
+    }
+
+    [TestMethod]
     public void AdmissionDimensionsRequireProducerProvenanceAndBoundedValues() {
         var policy = new EventExportPolicy();
         var fake = new ProxyEvent { Type = EventType.CustomEvent,
@@ -232,6 +302,62 @@ public sealed class EventExportPrivacyTests {
         } finally {
             ProxyEvent.Initialize(Options.Create(new ProxyConfig()), new Recorder());
         }
+    }
+
+    // Drives one backend-health report through the real producer and export projection; it runs twice so log-once is observable.
+    private static Dictionary<string, string> ExportBackendStatus(ProxyConfig options, HostConfig[] configs, out MonitorLogger logger) {
+        using var client = new HttpClient();
+        using var cancellation = new CancellationTokenSource();
+        options.Client = client;
+        var recorder = new Recorder();
+        var original = (ProxyEvent.AIAttr, ProxyEvent.ConAttr, ProxyEvent.EventAttr);
+        ProxyEvent.Initialize(Options.Create(options), recorder);
+        ProxyEvent.EventAttr = LogTargetAttr.From(["*"]);
+        ProxyEvent.AIAttr = new();
+        ProxyEvent.ConAttr = new();
+        try {
+            var hosts = configs.Select(config => (BaseHostHealth)new NonProbeableHostHealth(config, NullLogger.Instance)).ToList();
+            logger = new MonitorLogger();
+            var monitor = new EndpointMonitorService(Options.Create(options), new StubCircuitBreaker(0),
+                new FixedHosts(HostCollectionSnapshot.BuildFromHosts(hosts, 1)), new Lifetime(), recorder, cancellation, logger,
+                new ReadinessRegistry(Options.Create(options), NullLogger<ReadinessRegistry>.Instance));
+            monitor.DisplayHostStatus();
+            monitor.DisplayHostStatus();
+            Assert.AreEqual(2, recorder.Events.Count);
+            return JsonSerializer.Deserialize<Dictionary<string, string>>(recorder.Events[^1])!;
+        } finally {
+            (ProxyEvent.AIAttr, ProxyEvent.ConAttr, ProxyEvent.EventAttr) = original;
+            ProxyEvent.Initialize(Options.Create(new ProxyConfig()), new Recorder());
+        }
+    }
+
+    private sealed class MonitorLogger : ILogger<EndpointMonitorService> {
+        internal List<(LogLevel Level, string Text)> Entries { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) {
+            var values = state is IEnumerable<KeyValuePair<string, object?>> pairs ? string.Join("|", pairs.Select(pair => $"{pair.Key}={pair.Value}")) : "";
+            Entries.Add((logLevel, formatter(state, exception) + "\n" + values));
+        }
+    }
+
+    private sealed class FixedHosts(HostCollectionSnapshot snapshot) : IHostHealthCollection {
+        public HostCollectionSnapshot Current => snapshot;
+        public void StageHost(HostConfig config) => throw new NotSupportedException();
+        public void LoadFromConfig(IEnumerable<HostConfig> hostConfigs) => throw new NotSupportedException();
+        public void ReplaceConfiguration(IEnumerable<HostConfig> hostConfigs, IEnumerable<PathRouteDefinition> routeDefinitions) =>
+            throw new NotSupportedException();
+        public void Activate() => throw new NotSupportedException();
+        public BaseHostHealth AddHost(HostConfig config) => throw new NotSupportedException();
+        public bool RemoveHost(Guid hostId) => throw new NotSupportedException();
+        public bool UpdateHost(Guid hostId, Action<HostConfig> mutate) => throw new NotSupportedException();
+    }
+
+    private sealed class Lifetime : IHostApplicationLifetime {
+        public CancellationToken ApplicationStarted => CancellationToken.None;
+        public CancellationToken ApplicationStopping => CancellationToken.None;
+        public CancellationToken ApplicationStopped => CancellationToken.None;
+        public void StopApplication() { }
     }
 
     // Records the rendered message, every structured value and the Exception argument passed to the logger.

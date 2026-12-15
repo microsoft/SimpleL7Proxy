@@ -11,6 +11,7 @@ SimpleL7Proxy exports structured operational metadata without forwarding arbitra
 | `EventModelLabels` | `Cold:Logging:EventModelLabels` | empty | Exact, comma-separated model labels approved for export; use only non-sensitive ASCII letters, digits, dot, underscore and hyphen, 1–64 characters, starting with a letter or digit. |
 | `EventUserAliasKey` | `Cold:Logging:EventUserAliasKey` | empty | Secret: Base64 of 32 random bytes. Enables HMAC-SHA256 aliases scoped to the validated caller application and signed `oid`. Rotating it changes the aliases. |
 | `LocalEventDebug` | `Cold:Logging:LocalEventDebug` | `false` | Displays raw event details only in a non-redirected Development terminal (`DOTNET_ENVIRONMENT=Development`); does not change any exporter. |
+| `EventBackendHostLabels` | `Cold:Logging:EventBackendHostLabels` | `false` | Exports per-host backend health rows labelled by the operator's host key; see [Monitor backend health](#monitor-backend-health-without-endpoints). |
 
 Durations are milliseconds; token counts are nonnegative integers. The policy covers `ProxyEvent` producers, not independent SDK auto-collection, application `ILogger` messages, or trace files created by other components.
 
@@ -267,6 +268,31 @@ ErrorClass=Throttled
 
 > [!NOTE]
 > A connected Companion reader does not establish freshness. Check the latest valid summary timestamp, outcome count and `UsageAvailable` coverage. Missing usage is not zero usage, and event delivery does not enforce a budget.
+
+## Monitor backend health without endpoints
+
+**`S7P-Backend` events export per-host rows only when `EventBackendHostLabels=true`, and each row is named by a label, never by its URL.** When the option is off, the event carries only `ActiveHostsCount`, as before.
+
+```text
+EventBackendHostLabels=true
+Host1=https://primary.example.test
+Host-secondary=https://secondary.example.test
+```
+
+| Exported field | Value |
+|---|---|
+| `{n}-Host` | The host key (`Host1`, `Host-secondary`) when it is a 1–64 character label of ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit, and contains neither the configured DNS host nor the IP; otherwise `host-<ordinal>` (1-based position in the configured host list). |
+| `{n}-Status` | `Active` or `BelowThreshold` |
+| `{n}-Latency` | Non-negative milliseconds (decimal) |
+| `{n}-SuccessRate` | Percentage, 0–100 (decimal) |
+| `{n}-Calls`, `{n}-Errors` | Non-negative integers |
+| `LoadBalanceMode` | `latency`, `timetofirstbyte`, `roundrobin`, `prioritygroup` or `random` |
+| `SuccessRate` | Healthy threshold as a fraction, 0–1 (decimal) |
+
+`{n}` is the row number in latency order, so a host's row number can change between events; join on `{n}-Host`. Rows without a valid label are not exported.
+
+> [!TIP]
+> **Seeing `host-2` instead of a name?** The key was rejected, for example because it repeats the endpoint's host name. The proxy logs one warning per host with the ordinal only; rename the key, such as `Host-secondary`, and restart.
 
 ## Debug locally
 

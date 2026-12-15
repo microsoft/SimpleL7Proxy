@@ -139,6 +139,10 @@
                                 </table>
                             </div>
                         }
+                        else if (HostDetailUnavailable)
+                        {
+                            <div class="text-muted small mb-3">@_snapshot.Stats.ActiveHosts active host(s) reported; per-host detail unavailable.</div>
+                        }
                         else
                         {
                             <div class="text-muted small mb-3">No backend health received yet.</div>
@@ -2695,8 +2699,13 @@
         : "Not connected";
 
     private string BackendSubtitle => IsConnected
-        ? $"{Backends.Count} host(s) · {_snapshot.Stats.LoadBalancingMode}"
+        ? HostDetailUnavailable
+            ? $"{_snapshot.Stats.ActiveHosts} active host(s) · per-host detail unavailable"
+            : $"{Backends.Count} host(s) · {_snapshot.Stats.LoadBalancingMode}"
         : "Not connected";
+
+    // The producer reported only an active-host count; absence of rows is not zero hosts.
+    private bool HostDetailUnavailable => Backends.Count == 0 && _snapshot.Stats.HostDetailUnavailable;
 
     private string RequestHeaderTone { get; set; } = string.Empty;
     private string RuntimeHeaderTone { get; set; } = string.Empty;
@@ -3129,6 +3138,11 @@
 
     private string GetBackendsHeaderTone()
     {
+        if (IsConnected && HostDetailUnavailable)
+        {
+            return _snapshot.Stats.ActiveHosts > 0 ? "good" : "error";
+        }
+
         if (!IsConnected || Backends.Count == 0)
         {
             return "warn";
@@ -3151,6 +3165,11 @@
     {
         if (!string.Equals(BackendsHeaderTone, "good", StringComparison.OrdinalIgnoreCase))
         {
+            if (IsConnected && HostDetailUnavailable)
+            {
+                return "Proxy reports no active hosts.";
+            }
+
             if (!IsConnected || Backends.Count == 0)
             {
                 return "No backend health records received.";

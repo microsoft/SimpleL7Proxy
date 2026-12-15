@@ -77,6 +77,9 @@ public class ProxyConfig
     public string EventUserAliasKey { get; set; } = "";
     [ConfigOption("Logging:LocalEventDebug", Mode = ConfigMode.Cold)]
     public bool LocalEventDebug { get; set; }
+    /// <summary>Exports per-host backend health rows identified only by the operator-configured host key or an ordinal.</summary>
+    [ConfigOption("Logging:EventBackendHostLabels", Mode = ConfigMode.Cold)]
+    public bool EventBackendHostLabels { get; set; }
     [ConfigOption("Logging:LogAllRequestHeaders")]
     public bool LogAllRequestHeaders { get; set; } = false;
     [ConfigOption("Logging:LogAllRequestHeadersExcept")]

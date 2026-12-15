@@ -15,9 +15,11 @@ internal sealed class EventExportPolicy {
     private readonly FrozenSet<string> _models;
     private readonly byte[]? _aliasKey;
     private readonly string _midPrefix;
+    private readonly bool _backendHostLabels;
 
     internal EventExportPolicy(ProxyConfig? options = null) {
         _midPrefix = options?.CompleteIDstr ?? "";
+        _backendHostLabels = options?.EventBackendHostLabels ?? false;
         _models = options?.EventModelLabels.ToFrozenSet(StringComparer.Ordinal) ?? FrozenSet<string>.Empty;
         if (_models.Any(label => !IsLabel(label)))
             throw new FormatException("EventModelLabels requires 1-64 character ASCII model labels.");
@@ -70,7 +72,9 @@ internal sealed class EventExportPolicy {
     }
 
     private void ProjectStandardFields(ProxyEvent source, ProxyEvent result) {
+        var backendHealth = _backendHostLabels && source.Type == EventType.Backend;
         foreach (var (key, value) in source) {
+            if (backendHealth && ProjectBackendHealth(source, result, key, value)) continue;
             switch (key) {
                 case "Model": case "RequestedModel": case "EffectiveModel": case "ModelBefore": case "ModelAfter":
                     if (_models.Contains(value)) result[key] = value;
@@ -169,6 +173,47 @@ internal sealed class EventExportPolicy {
                     break;
             }
         }
+    }
+
+    // Backend health rows are exported only under the producer's validated label; the raw host description never crosses.
+    private static bool ProjectBackendHealth(ProxyEvent source, ProxyEvent result, string key, string value) {
+        switch (key) {
+            case "LoadBalanceMode":
+                if (value is Constants.Latency or Constants.TimeToFirstByte or Constants.RoundRobin or Constants.PriorityGroup or Constants.Random)
+                    result[key] = value;
+                return true;
+            case "SuccessRate":
+                if (double.TryParse(value, NumberStyles.Float, Culture, out var threshold) && threshold is >= 0 and <= 1)
+                    result[key] = threshold.ToString(Culture);
+                return true;
+        }
+        var dash = key.IndexOf('-');
+        if (dash is < 1 or > 3 || key[0] == '0' || !int.TryParse(key.AsSpan(0, dash), NumberStyles.None, Culture, out var row))
+            return false;
+        if (!source.TryGetValue($"{row}-Label", out var label) || !IsLabel(label)) return true;
+        switch (key[(dash + 1)..]) {
+            case "Label":
+                result[$"{row}-Host"] = label;
+                break;
+            case "Status" when value.EndsWith(" Active", StringComparison.Ordinal):
+                result[key] = "Active";
+                break;
+            case "Status" when value.EndsWith(" Below threshold", StringComparison.Ordinal):
+                result[key] = "BelowThreshold";
+                break;
+            case "Latency":
+                if (double.TryParse(value, NumberStyles.Float, Culture, out var latency) && latency >= 0 && latency <= TimeSpan.FromDays(365).TotalMilliseconds)
+                    result[key] = latency.ToString(Culture);
+                break;
+            case "SuccessRate":
+                if (double.TryParse(value, NumberStyles.Float, Culture, out var rate) && rate is >= 0 and <= 100)
+                    result[key] = rate.ToString(Culture);
+                break;
+            case "Calls": case "Errors":
+                if (long.TryParse(value, NumberStyles.None, Culture, out var count)) result[key] = count.ToString(Culture);
+                break;
+        }
+        return true;
     }
 
     internal static bool IsLabel(string? value) => value is { Length: > 0 and <= 64 } &&

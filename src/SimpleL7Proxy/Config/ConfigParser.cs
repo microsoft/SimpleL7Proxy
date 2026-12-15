@@ -119,6 +119,7 @@ public static class ConfigParser
         ("ObserveRequestMetadata", "ObserveRequestMetadata"),
         ("EventUserAliasKey", "EventUserAliasKey"),
         ("LocalEventDebug", "LocalEventDebug"),
+        ("EventBackendHostLabels", "EventBackendHostLabels"),
         ("LOGTOFILE", "LogToFile"),
         ("LOGFILE_NAME", "LogFileName"),
         ("LOGDATETIME", "LogDateTime"),
