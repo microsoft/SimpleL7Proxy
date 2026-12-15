@@ -5,8 +5,8 @@ Start SimpleL7Proxy, connect one backend, and confirm that a request reaches it.
 ## TL;DR
 
 1. **Choose:** deploy to Azure for a hosted environment, or run locally to try a release or develop changes.
-2. **Connect:** add one backend through CompanionApp or environment variables.
-3. **Verify:** check readiness, then send a model request and confirm its response and `BackendHost`.
+2. **Connect:** add one backend through CompanionApp, App Configuration, or environment variables.
+3. **Verify:** send a model request and confirm its response and `BackendHost`.
 
 <a id="1-run"></a>
 
@@ -87,7 +87,7 @@ Choose CompanionApp or curl to send a request through the proxy and test the bac
 <tbody>
 <tr>
 <td>Use Investigator to select a model and API, send a prompt, and review the response status and duration.</td>
-<td>Use the terminal to check proxy health, send a model request, and inspect the response and headers.</td>
+<td>Use the terminal to send a model request and inspect the response and headers.</td>
 </tr>
 <tr>
 <td><a href="companionapp-investigator.md">Test with Investigator</a></td>
@@ -96,30 +96,15 @@ Choose CompanionApp or curl to send a request through the proxy and test the bac
 </tbody>
 </table>
 
-We'll check the proxy's health, then send a request to the backend you connected. **Liveness confirms that the listener responds; the expected model response confirms forwarding.**
-
-In a second Bash terminal, set the proxy URL. For Azure, replace the local value with the HTTPS proxy URL from deployment output; for a different local host port, update `8000`.
-
-```bash
-PROXY_URL="http://localhost:8000"
-
-# Check liveness, then readiness.
-curl -i "$PROXY_URL/liveness"
-curl -i "$PROXY_URL/readiness"
-```
-
-Next, [send a request with Investigator](companionapp-investigator.md) or use the model request from your connection guide. If you enabled inbound proxy authentication, include its required credentials.
-
-- [ ] `/liveness` returns HTTP 200: the proxy listener responds.
-- [ ] `/readiness` returns HTTP 200: the proxy's health gates permit traffic.
-- [ ] The model request returns the expected backend response body.
-- [ ] Its `BackendHost` response header identifies your selected backend.
-
-> [!TIP]
-> A readiness HTTP 503 before backend setup is the signal to connect a backend. After configuration, repeat the check; if it stays at 503, inspect [health status](../reference/health-endpoints.md). For a direct-mode host, use the model response to verify credentials because that host is not actively probed.
-
-For more diagnostic signals, follow [Verify SimpleL7Proxy](verify.md).
+Follow your selected testing guide. If you enabled inbound proxy authentication, include its required credentials.
 
 ## What next?
 
-You now have a proxy that forwards requests to a backend. [Inspect request details](companionapp-request-details.md) to follow its processing, or explore the [CompanionApp guides](companionapp-visual-guide.md) for routing, pricing, and reports. Before sharing access, [configure security](../how-to/configure-security.md); use the [configuration reference](../reference/configuration.md) when you need more control.
+You now have a proxy that forwards requests to a backend. Before sharing access, [configure security](../how-to/configure-security.md).
+
+Explore next:
+
+- [Check backend health](check-backend-health.md) for probes and diagnostic reports.
+- [Inspect request details](companionapp-request-details.md) to follow request processing.
+- [Use CompanionApp](companionapp-visual-guide.md) for routing, pricing, and reports.
+- [Configuration reference](../reference/configuration.md) for advanced settings.
