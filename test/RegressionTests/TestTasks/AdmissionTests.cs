@@ -1,11 +1,15 @@
 using System.Net;
 using System.Text;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using SharedParser.Tokenomics.LLM.Usage;
 using SimpleL7Proxy.Admission;
 using SimpleL7Proxy.Config;
 using SimpleL7Proxy.Events;
 using SimpleL7Proxy.Proxy;
+using SimpleL7Proxy.StreamProcessor;
 
 namespace SimpleL7Proxy.Test;
 
@@ -362,6 +366,61 @@ public sealed class AdmissionTests : IRegressionTestMetadata
         Assert.IsFalse(await ledger.SettleAsync(ticket.ReservationId, 0, AdmissionSettlementKind.Released));
         Assert.AreEqual(42, Usage(ledger, CallerA, "gpt-4o").Tokens);
         Assert.AreEqual(1, events.Count(e => e["Event"] == "S7P-AdmissionSettlement"));
+    }
+
+    [TestMethod]
+    [DataRow("observe", false)]
+    [DataRow("observe", true)]
+    [DataRow("enforce", false)]
+    [DataRow("enforce", true)]
+    [RegressionTestCase("admission-control", "Pass-through observation does not alter settlement", "Observer-derived counts are exported only after settlement, which must continue using the original processor usage or retain the reservation.")]
+    public async Task PassThroughObservation_DoesNotChangeSettlement(string mode, bool processorUsage)
+    {
+        async Task<long> Run(bool observe)
+        {
+            var (controller, ledger, _) = Create(mode, Policy(Scope(CallerA, "gpt-4o", limits: "\"hourlyTokens\": 100000")));
+            var options = new ProxyConfig { TokenomicsEnable = false, ObserveRequestMetadata = true, ObservePassThroughUsage = observe };
+            using var rd = Request(CallerA, Body("gpt-4o", 100));
+            rd.EffectiveModel = "gpt-4o";
+            rd.OutputStream = new MemoryStream();
+            await controller.AdmitAsync(rd);
+            await controller.BeforeDispatchAsync(rd);
+            controller.EndAttempt(rd, 200, true);
+            if (processorUsage)
+            {
+                rd.EventData["usage.input_tokens"] = "12";
+                rd.EventData["usage.output_tokens"] = "30";
+            }
+
+            var context = (WorkerContext)RuntimeHelpers.GetUninitializedObject(typeof(WorkerContext));
+            typeof(WorkerContext).GetField("<Admission>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(context, controller);
+            typeof(WorkerContext).GetField("<StreamProcessorFactory>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(context, new StreamProcessorFactory(NullLogger<StreamProcessorFactory>.Instance));
+            var worker = (ProxyWorker)RuntimeHelpers.GetUninitializedObject(typeof(ProxyWorker));
+            foreach (var (name, value) in new (string, object)[] {
+                ("_wrkCntxt", context), ("_options", options), ("_logger", NullLogger<ProxyRequestHandler>.Instance),
+                ("_lifecycleManager", new RequestLifecycleManager(NullLogger<RequestLifecycleManager>.Instance, Options.Create(options))),
+                ("_streamFlusher", new StreamFlusher(options)) })
+                typeof(ProxyWorker).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(worker, value);
+
+            using var response = new ProxyData {
+                StreamingProcessorName = StreamProcessorFactory.DEFAULT_PROCESSOR,
+                BodyResponseMessage = new HttpResponseMessage(HttpStatusCode.OK) {
+                    Content = new StringContent("""{"usage":{"input_tokens":11,"output_tokens":4}}""", Encoding.UTF8, "application/json")
+                }
+            };
+            await (Task)typeof(ProxyWorker).GetMethod("StreamResponseAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(worker, [rd, response])!;
+            Assert.AreEqual(observe ? 11 : processorUsage ? 12 : 0, response.UsageStats!.InputTokens);
+            Assert.AreEqual(observe || processorUsage ? "true" : "false", rd.EventData["Usage.Available"]);
+            await controller.CompleteAsync(rd);
+            return Usage(ledger, CallerA, "gpt-4o").Tokens;
+        }
+
+        var off = await Run(false);
+        var on = await Run(true);
+        Assert.AreEqual(processorUsage ? 42 : Estimate(Body("gpt-4o", 100), 100), off);
+        Assert.AreEqual(off, on);
     }
 
     [TestMethod]

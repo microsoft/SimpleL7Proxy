@@ -24,6 +24,12 @@ EventModelLabels=gpt-4o,gpt-4o-mini
 Only allowlisted models appear in the existing `Model` event field; an empty allowlist emits no model.
 Existing `LogToEvents`/`LogToAI` selectors still control export: select `tokenomics` to receive request-outcome summaries.
 Choose a usage-capable backend processor to observe provider counts; observation does not select or replace the processor.
+For responses copied by the default pass-through processor, the separate cold, default-off `ObservePassThroughUsage=true`
+(`Logging:ObservePassThroughUsage`) reads usage counts from successful unencoded JSON and event-stream bodies after each chunk is
+written. Scanning is synchronous and adds CPU work before each write returns; it changes no response bytes, write or flush ordering, headers, processor selection or admission settlement. It fills only the existing usage event fields, keeps fixed per-response state,
+and is ignored when Tokenomics is enabled or another processor is selected. Event streams count only a final usage record
+(an OpenAI-style chunk before `[DONE]`, Anthropic `message_delta`, or a terminal Responses event); a stream that ends early stays unknown.
+Anthropic Messages bodies use Anthropic counting even without a model label, and cache counters the selected rules would ignore leave usage unknown.
 `UsageAvailable` is true only for complete, valid input/output usage (including measured zero).
 These validity checks also apply with Tokenomics enabled; the observation switch does not disable them.
 Model-based normalization rejects invalid counters recognized by any provider map; a preferred or fallback schema cannot hide them.
