@@ -59,7 +59,7 @@ Records are routed by their `Type` field. All other `Type` values MUST be ignore
 
 | `Type` | Effect on state |
 | --- | --- |
-| `S7P-Backend` | Replaces backend health list + fleet info. |
+| `S7P-Backend` | Replaces backend health list + fleet info; an event without `{i}-Host` rows records only `ActiveHostsCount` (see F.4). |
 | `S7P-ProxyRequestEnqueued` | Records enqueue success; captures Enqueue phase; adds lifecycle step. |
 | `S7P-BackendRequest` | Adds a per-attempt request item (feeds **Endpoints** only). |
 | `S7P-ServerError` | Records a server-side rejection; adds lifecycle step. |
@@ -140,6 +140,12 @@ Primary = `OPEN` when server CB open, else `CLOSED`; "live state". CSS = `warnin
 
 ### F.4 Backends card
 Header subtitle: `N host(s) · <LoadBalancingMode>`. One tile per host from the latest `S7P-Backend` event (fields `{i}-Host`, `{i}-Status`, `{i}-Latency`, `{i}-SuccessRate`, `{i}-Calls`, `{i}-Errors`, enumerated `i = 1..`).
+
+`{i}-Host` is a host URL/description from raw events or an operator-configured label (`EventBackendHostLabels=true`, e.g. `Host1` or `host-2`); a label is shown as-is.
+
+- REQUIRED: an `S7P-Backend` event with no `{i}-Host` rows but a parsable `ActiveHostsCount` shows `N active host(s) · per-host detail unavailable`. It MUST NOT render as `0 host(s)` or zero healthy hosts. A missing `ActiveHostsCount` changes nothing.
+- REQUIRED: with mixed producers, per-host rows received within the last 3 minutes are kept when an aggregate-only event arrives; older rows are replaced by the aggregate.
+- Header tone for an aggregate-only report: `good` when `ActiveHostsCount > 0`, `error` when the proxy reports 0.
 
 | Field | Source / rule |
 | --- | --- |

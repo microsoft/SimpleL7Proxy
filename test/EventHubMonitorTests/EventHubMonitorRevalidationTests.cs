@@ -248,8 +248,98 @@ public sealed class EventHubMonitorRevalidationTests
         Assert.AreEqual(0, store.GetSnapshot().Requests.Count, "Request older than 1h must be purged.");
     }
 
+    // ── §F.4: label-only and aggregate-only backend reports ──
+
+    [TestMethod]
+    public async Task Backends_LabelledRowsRenderWithoutEndpointDetail()
+    {
+        var store = new EventHubMonitorStore(new FixedTimeProvider(FixedNow));
+        await ImportAsync(store, LabelledBackendEvent());
+
+        var snapshot = store.GetSnapshot();
+        CollectionAssert.AreEqual(new[] { "Host1", "host-2" }, snapshot.Backends.Select(b => b.Name).ToArray());
+        CollectionAssert.AreEqual(new[] { "healthy", "down" }, snapshot.Backends.Select(b => b.Css).ToArray(), "50% < 0.8 threshold.");
+        Assert.AreEqual("BelowThreshold", snapshot.Backends[1].Status);
+        Assert.AreEqual(120.5, snapshot.Backends[0].LatencyMs, 0.001);
+        Assert.AreEqual(4, snapshot.Backends[0].ProbeSuccesses);
+        Assert.AreEqual(1, snapshot.Stats.ActiveHosts);
+        Assert.AreEqual(2, snapshot.Stats.TotalHosts);
+        Assert.AreEqual("roundrobin", snapshot.Stats.LoadBalancingMode);
+        Assert.IsFalse(snapshot.Stats.HostDetailUnavailable);
+    }
+
+    [TestMethod]
+    public async Task Backends_AggregateOnlyReportKeepsActiveCountInsteadOfZeroHosts()
+    {
+        var store = new EventHubMonitorStore(new FixedTimeProvider(FixedNow));
+        await ImportAsync(store, new Dictionary<string, string> { ["Type"] = "S7P-Backend", ["Ver"] = "9.9.9" });
+        var missing = store.GetSnapshot();
+        Assert.IsFalse(missing.Stats.HostDetailUnavailable, "A report without ActiveHostsCount carries no host information.");
+        Assert.AreEqual(0, missing.Backends.Count);
+
+        await ImportAsync(store, new Dictionary<string, string> { ["Type"] = "S7P-Backend", ["ActiveHostsCount"] = "2", ["Ver"] = "9.9.9" });
+        var aggregate = store.GetSnapshot();
+        Assert.IsTrue(aggregate.Stats.HostDetailUnavailable);
+        Assert.AreEqual(2, aggregate.Stats.ActiveHosts);
+        Assert.AreEqual(0, aggregate.Backends.Count);
+        Assert.AreEqual("9.9.9", aggregate.Stats.ProxyVersion);
+    }
+
+    [TestMethod]
+    public async Task Backends_MixedProducerVersionsKeepRecentRowsUntilTheyAgeOut()
+    {
+        var aggregateOnly = new Dictionary<string, string> { ["Type"] = "S7P-Backend", ["ActiveHostsCount"] = "3" };
+        var store = new EventHubMonitorStore(new FixedTimeProvider(FixedNow));
+        await ImportAsync(store, aggregateOnly, LabelledBackendEvent(), aggregateOnly);
+        var mixed = store.GetSnapshot();
+        Assert.AreEqual(2, mixed.Backends.Count, "A recent labelled report outranks an aggregate from an older producer.");
+        Assert.IsFalse(mixed.Stats.HostDetailUnavailable);
+        Assert.AreEqual(1, mixed.Stats.ActiveHosts);
+
+        var clock = new MutableTimeProvider(FixedNow);
+        var aging = new EventHubMonitorStore(clock);
+        aging.UpdateBackends(mixed.Backends);
+        aging.UpdateFleet(new FleetInfoSnapshot { ActiveHosts = 1, TotalHosts = 2 });
+        clock.Now = FixedNow + EventHubMonitorStore.BackendDetailRetention - TimeSpan.FromSeconds(1);
+        aging.UpdateBackendAggregate(new FleetInfoSnapshot { ActiveHosts = 3 });
+        Assert.AreEqual(2, aging.GetSnapshot().Backends.Count);
+
+        clock.Now = FixedNow + EventHubMonitorStore.BackendDetailRetention;
+        aging.UpdateBackendAggregate(new FleetInfoSnapshot { ActiveHosts = 3 });
+        var aged = aging.GetSnapshot();
+        Assert.AreEqual(0, aged.Backends.Count);
+        Assert.IsTrue(aged.Stats.HostDetailUnavailable);
+        Assert.AreEqual(3, aged.Stats.ActiveHosts);
+    }
+
     // ── helpers ──
 
+    // Shape of an S7P-Backend event exported with EventBackendHostLabels=true.
+    private static Dictionary<string, string> LabelledBackendEvent() => new()
+    {
+        ["Type"] = "S7P-Backend", ["ActiveHostsCount"] = "1", ["LoadBalanceMode"] = "roundrobin", ["SuccessRate"] = "0.8", ["Ver"] = "9.9.9",
+        ["1-Host"] = "Host1", ["1-Status"] = "Active", ["1-Latency"] = "120.5", ["1-SuccessRate"] = "100", ["1-Calls"] = "5", ["1-Errors"] = "1",
+        ["2-Host"] = "host-2", ["2-Status"] = "BelowThreshold", ["2-Latency"] = "300", ["2-SuccessRate"] = "50", ["2-Calls"] = "2", ["2-Errors"] = "1",
+    };
+
+    private static async Task ImportAsync(EventHubMonitorStore store, params Dictionary<string, string>[] events)
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            await File.WriteAllLinesAsync(path, events.Select(record => System.Text.Json.JsonSerializer.Serialize(record)));
+            using var reader = new EventHubReader(store, new ProxyMetricsCatalog(),
+                Options.Create(new EventHubMonitorOptions { EventHubEnabled = false, LocalFilePath = path }),
+                NullLogger<EventHubReader>.Instance);
+            await reader.StartAsync(CancellationToken.None);
+            await reader.ExecuteTask!;
+            await reader.StopAsync(CancellationToken.None);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
     private IEnumerable<MultiRequestStatusItem> FinalRequests() => _snapshot.Requests.Where(r =>
         string.Equals(r.EventType, "S7P-ProxyRequest", StringComparison.OrdinalIgnoreCase)
         || string.Equals(r.EventType, "S7P-ProxyRequestExpired", StringComparison.OrdinalIgnoreCase));

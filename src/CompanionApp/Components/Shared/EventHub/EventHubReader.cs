@@ -766,6 +766,17 @@ public sealed class EventHubReader : BackgroundService
 
         if (backends.Count == 0)
         {
+            // Without per-host rows only the reported active count is known; a missing count is not zero hosts.
+            if (ParseNullableInt(eventData, "ActiveHostsCount") is { } activeHosts && activeHosts >= 0)
+            {
+                _store.UpdateBackendAggregate(new FleetInfoSnapshot
+                {
+                    ActiveHosts = activeHosts,
+                    LoadBalancingMode = GetValue(eventData, "LoadBalanceMode", "latency"),
+                    ProxyVersion = GetValue(eventData, "Ver"),
+                });
+            }
+
             return;
         }
 

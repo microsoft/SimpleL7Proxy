@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Globalization;
+using System.Net;
 using Microsoft.Extensions.Options;
 using System.Text;
 using Azure.Core;
@@ -443,8 +445,11 @@ public class EndpointMonitorService : BackgroundService, IEndpointMonitorService
 
   public string HostStatus { get; set; } = "-";
 
+  // Hosts whose configured key could not be exported; each is logged once, by ordinal only.
+  private readonly HashSet<Guid> _unlabelledHostsLogged = [];
+
   // Display the status of the hosts
-  private void DisplayHostStatus()
+  internal void DisplayHostStatus()
   {
     // Reuse and clear the status event instance
     _statusEvent.Clear();
@@ -452,7 +457,7 @@ public class EndpointMonitorService : BackgroundService, IEndpointMonitorService
     _statusEvent["Timestamp"] = DateTime.UtcNow.ToString("o");
     _statusEvent["LoadBalanceMode"] = _options.LoadBalanceMode;
     _statusEvent["ActiveHostsCount"] = ActiveHostCount().ToString();
-    _statusEvent["SuccessRate"] = _successRate.ToString();
+    _statusEvent["SuccessRate"] = _successRate.ToString(CultureInfo.InvariantCulture);
 
     StringBuilder sb = new StringBuilder();
     sb.Append("\n\n============ Host Status =========\n");
@@ -461,8 +466,9 @@ public class EndpointMonitorService : BackgroundService, IEndpointMonitorService
     int counter = 0;
 
     var statusIndicator = string.Empty;
-    if (_backendHosts != null)
-      foreach (var host in _backendHosts.OrderBy(h => h.AverageLatency()))
+    var hosts = _backendHosts;
+    if (hosts != null)
+      foreach (var host in hosts.OrderBy(h => h.AverageLatency()))
       {
         statusIndicator = host.SuccessRate() >= _successRate ? "✓ Active" : "✗ Below threshold";
         var roundedLatency = Math.Round(host.AverageLatency(), 3);
@@ -476,12 +482,14 @@ public class EndpointMonitorService : BackgroundService, IEndpointMonitorService
         sb.Append($"{statusIndicator} Host: {host.Url} Lat: {roundedLatency}ms Succ: {successRatePercentage}% {hoststatus}\n");
 
         _statusEvent[$"{counter}-Host"] = host.ToString();
-        _statusEvent[$"{counter}-Latency"] = roundedLatency.ToString();
-        _statusEvent[$"{counter}-SuccessRate"] = successRatePercentage.ToString();
+        _statusEvent[$"{counter}-Latency"] = roundedLatency.ToString(CultureInfo.InvariantCulture);
+        _statusEvent[$"{counter}-SuccessRate"] = successRatePercentage.ToString(CultureInfo.InvariantCulture);
         _statusEvent[$"{counter}-Calls"] = calls.ToString();
         _statusEvent[$"{counter}-Errors"] = errors.ToString();
         _statusEvent[$"{counter}-Average"] = average.ToString();
         _statusEvent[$"{counter}-Status"] = statusIndicator;
+        if (_options.EventBackendHostLabels)
+          _statusEvent[$"{counter}-Label"] = ExportHostLabel(host, hosts.IndexOf(host) + 1);
       }
 
     _statusEvent.SendEvent();
@@ -498,6 +506,28 @@ public class EndpointMonitorService : BackgroundService, IEndpointMonitorService
       GC.WaitForPendingFinalizers();
       _lastGCTime = DateTime.Now;
     }
+  }
+
+  // Exports the operator-configured host key, or host-<ordinal> when the key is missing or could reveal the endpoint.
+  private string ExportHostLabel(BaseHostHealth host, int ordinal)
+  {
+    if (IsExportableHostLabel(host.Config))
+      return host.Config.ConfigKey;
+    if (host.Config.ConfigKey.Length > 0 && _unlabelledHostsLogged.Add(host.guid))
+      _logger.LogWarning("[POLLER ] A backend host key is not an exportable label; backend events use host-{Ordinal}", ordinal);
+    return $"host-{ordinal}";
+  }
+
+  internal static bool IsExportableHostLabel(HostConfig config)
+  {
+    var label = config.ConfigKey;
+    if (!EventExportPolicy.IsLabel(label) || IPAddress.TryParse(label, out _))
+      return false;
+    var dnsHost = Uri.TryCreate(config.Host, UriKind.Absolute, out var uri) ? uri.IdnHost : string.Empty;
+    return !Embeds(label, dnsHost) && !Embeds(label, config.IpAddr);
+
+    static bool Embeds(string label, string? value) =>
+      !string.IsNullOrEmpty(value) && label.Contains(value, StringComparison.OrdinalIgnoreCase);
   }
 
   // Fetches the OAuth2 Token as a seperate task. The token is fetched and updated 100ms before it expires. 

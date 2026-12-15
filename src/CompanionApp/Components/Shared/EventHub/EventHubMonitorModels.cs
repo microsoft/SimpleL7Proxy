@@ -35,6 +35,8 @@ public sealed record FleetInfoSnapshot
 {
     public int ActiveHosts { get; init; }
     public int TotalHosts { get; init; }
+    /// <summary>The producer reported only <see cref="ActiveHosts"/>; per-host rows were not exported.</summary>
+    public bool HostDetailUnavailable { get; init; }
     public double ProbeLatencyMs { get; init; }
     public string LoadBalancingMode { get; init; } = "latency";
     public string PrimaryBackend { get; init; } = string.Empty;
@@ -55,6 +57,7 @@ public sealed record RuntimeStatsSnapshot
     public double AverageRequestSizeBytes { get; init; }
     public int ActiveHosts { get; init; }
     public int TotalHosts { get; init; }
+    public bool HostDetailUnavailable { get; init; }
     public double BackendProbeLatencyMs { get; init; }
     public string LoadBalancingMode { get; init; } = "latency";
     public string PrimaryBackend { get; init; } = string.Empty;

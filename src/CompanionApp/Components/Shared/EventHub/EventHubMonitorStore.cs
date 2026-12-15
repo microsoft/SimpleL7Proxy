@@ -17,6 +17,12 @@ public sealed class EventHubMonitorStore
     /// <summary>Trailing window used to compute requests-per-second.</summary>
     private static readonly TimeSpan RateWindow = TimeSpan.FromSeconds(5);
 
+    /// <summary>
+    /// How long per-host backend rows outrank aggregate-only reports. Producers report about once a
+    /// minute, so a mixed fleet keeps its labelled rows while an all-aggregate fleet replaces them.
+    /// </summary>
+    public static readonly TimeSpan BackendDetailRetention = TimeSpan.FromMinutes(3);
+
     private readonly TimeProvider _time;
     private readonly object _gate = new();
 
@@ -28,6 +34,7 @@ public sealed class EventHubMonitorStore
     private readonly LinkedList<TimedRequest> _requests = new();
 
     private IReadOnlyList<BackendHealthSnapshot> _backends = Array.Empty<BackendHealthSnapshot>();
+    private DateTimeOffset _backendsUpdatedUtc;
     private FleetInfoSnapshot _fleet = new();
     private int _requestCounter;
     private bool _hasData;
@@ -80,6 +87,26 @@ public sealed class EventHubMonitorStore
         lock (_gate)
         {
             _backends = backends.ToArray();
+            _backendsUpdatedUtc = _time.GetUtcNow();
+            MarkDataReceived();
+        }
+        Changed?.Invoke();
+    }
+
+    /// <summary>
+    /// Records a backend report that carries only the active-host count. Recent per-host rows are kept;
+    /// otherwise the rows are cleared and the fleet is marked as lacking per-host detail.
+    /// </summary>
+    public void UpdateBackendAggregate(FleetInfoSnapshot fleet)
+    {
+        ArgumentNullException.ThrowIfNull(fleet);
+        lock (_gate)
+        {
+            if (_backends.Count == 0 || _time.GetUtcNow() - _backendsUpdatedUtc >= BackendDetailRetention)
+            {
+                _backends = Array.Empty<BackendHealthSnapshot>();
+                _fleet = fleet with { HostDetailUnavailable = true };
+            }
             MarkDataReceived();
         }
         Changed?.Invoke();
@@ -466,6 +493,7 @@ public sealed class EventHubMonitorStore
                 AverageRequestSizeBytes = requestSizeCount == 0 ? 0 : (double)requestSizeTotal / requestSizeCount,
                 ActiveHosts = _fleet.ActiveHosts,
                 TotalHosts = _fleet.TotalHosts,
+                HostDetailUnavailable = _fleet.HostDetailUnavailable,
                 BackendProbeLatencyMs = _fleet.ProbeLatencyMs,
                 LoadBalancingMode = _fleet.LoadBalancingMode,
                 PrimaryBackend = _fleet.PrimaryBackend,
