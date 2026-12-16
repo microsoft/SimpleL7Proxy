@@ -76,6 +76,9 @@ public class EventDataBuilder
         // Context.Response.OutputStream.Close()) so it captures the full proxy-side send time.
         eventData["TTFB-Latency"] = timeTaken.TotalMilliseconds.ToString("F3");
         eventData["Total-Latency"] = timeTaken.TotalMilliseconds.ToString("F3");
+        eventData["Body-Read-Latency"] = request.BodyReadLatency.TotalMilliseconds.ToString("F3");
+        eventData["First-Attempt-Latency"] = (request.FirstProxyAttemptTime - request.EnqueueTime).TotalMilliseconds.ToString("F3");
+        eventData["Last-Attempt-Latency"] = (request.LastProxyAttemptTime - request.EnqueueTime).TotalMilliseconds.ToString("F3");
         eventData["Attempts"] = request.BackendAttempts.ToString();
         eventData["Lifetime-Attempts"]         = request.LifetimeBackendAttempts.ToString();
         eventData["Policy-Cycle-Counter"]      = request.PolicyCycleCounter.ToString();

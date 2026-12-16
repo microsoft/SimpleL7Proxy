@@ -206,6 +206,9 @@ public class RequestData : IDisposable, IAsyncDisposable
     public double BodyReadDurationMilliseconds { get; private set; }
     public DateTime DequeueTime { get; set; }
     public DateTime EnqueueTime { get; set; }
+    public TimeSpan BodyReadLatency { get; set; } = TimeSpan.Zero;
+    public DateTime FirstProxyAttemptTime { get; set; } = DateTime.MinValue;
+    public DateTime LastProxyAttemptTime { get; set; } = DateTime.MinValue;
     public DateTime ExpiresAt { get; set; }
     public DateTime Timestamp { get; private set; }
     public Guid Guid { get; set; }
@@ -373,19 +376,20 @@ public class RequestData : IDisposable, IAsyncDisposable
         }
     }
 
-    public async Task<byte[]> CacheBodyAsync()
+    public async Task<(byte[], TimeSpan)> CacheBodyAsync()
     {
 
         if (BodyBytes != null)
         {
-            return BodyBytes;
+            return (BodyBytes, TimeSpan.Zero);
         }
 
         if (Body is null)
         {
-            return [];
+            return (Array.Empty<byte>(), TimeSpan.Zero);
         }
 
+        DateTime beginTime = DateTime.UtcNow;
         // Read the body stream once and reuse it
         using (MemoryStream ms = new())
         {
@@ -402,7 +406,7 @@ public class RequestData : IDisposable, IAsyncDisposable
             }
         }
 
-        return BodyBytes;
+        return (BodyBytes, DateTime.UtcNow - beginTime);
     }
 
     public void CalculateExpiration(int defaultTTLSecs, string TtlHeaderName)

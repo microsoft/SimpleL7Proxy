@@ -1,5 +1,13 @@
 # Release Notes #
 
+2.2.13.3
+
+Proxy:
+* Add Header Body-Read-Latency:  Time taken to read the body from client
+* Add Header First-Attempt-Latency: Amount of time spent from receiving the request to first attempt
+* Add Header Last-Attempt-Latency: Amount of time spent from receiving the request to most recent attempt
+
+
 2.2.13.2.5
 Bug fix: Add empty token check 
 Bug fix: Regression fix for auth settings

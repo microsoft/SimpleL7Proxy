@@ -994,7 +994,9 @@ public class ProxyWorker : IConfigChangeSubscriber
                 byte[] bodyBytes;
                 try
                 {
-                    bodyBytes = await request.CacheBodyAsync().ConfigureAwait(false);
+                    (bodyBytes, var readTimespan) = await request.CacheBodyAsync().ConfigureAwait(false);
+                    if ( request.BodyReadLatency == TimeSpan.Zero)
+                        request.BodyReadLatency = readTimespan;
                 }
                 catch (Exception ex)
                 {
@@ -1106,6 +1108,10 @@ public class ProxyWorker : IConfigChangeSubscriber
                             HealthCheckService.EnterState(_id, WorkerState.Receiving);
 
                             // DO NOT ADD A USING BLOCK HERE - we need to process the response outside of this block
+                            request.LastProxyAttemptTime = DateTime.UtcNow;
+                            
+                            if (request.FirstProxyAttemptTime == DateTime.MinValue)
+                                request.FirstProxyAttemptTime = request.LastProxyAttemptTime;
 
                             var proxyResponse = await _options.Client!.SendAsync(
                                 proxyRequest, HttpCompletionOption.ResponseHeadersRead, requestCts.Token).ConfigureAwait(false);
