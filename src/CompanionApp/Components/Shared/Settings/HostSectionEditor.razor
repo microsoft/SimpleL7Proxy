@@ -42,7 +42,7 @@ else
             <tr class="config-host-row @(setting.IsChanged ? "config-row-changed" : string.Empty)" @key="setting.Key"
                 @onclick="() => EditHost(setting)">
                 <th scope="row">
-                    <button type="button" class="btn btn-link p-0 fw-semibold text-start" @onclick:stopPropagation="true" @onclick="() => EditHost(setting)">@setting.Name</button>
+                    <button data-config-view type="button" class="btn btn-link p-0 fw-semibold text-start" @onclick:stopPropagation="true" @onclick="() => EditHost(setting)">@setting.Name</button>
                 </th>
                 @foreach (var column in HostColumns)
                 {
@@ -532,7 +532,7 @@ else
                         <span class="bi bi-trash me-1" aria-hidden="true"></span>Delete host
                     </button>
                 }
-                <button type="button" class="btn btn-sm btn-outline-secondary" @onclick="CancelNewHost">Cancel</button>
+                <button data-config-view type="button" class="btn btn-sm btn-outline-secondary" @onclick="CancelNewHost">Cancel</button>
                 <button type="button" class="btn btn-sm btn-primary" disabled="@string.IsNullOrWhiteSpace(_newHostName)" @onclick="CommitNewHost">@(_editingHost is null ? "Add host" : "Save")</button>
             </div>
         </div>

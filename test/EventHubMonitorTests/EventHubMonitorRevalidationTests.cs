@@ -248,6 +248,54 @@ public sealed class EventHubMonitorRevalidationTests
         Assert.AreEqual(0, store.GetSnapshot().Requests.Count, "Request older than 1h must be purged.");
     }
 
+    [TestMethod]
+    public void Retention_FollowsConfiguredHoursAndCapsTheRetainedCount()
+    {
+        var clock = new MutableTimeProvider(FixedNow);
+        var store = new EventHubMonitorStore(clock, Microsoft.Extensions.Options.Options.Create(
+            new EventHubMonitorOptions { RequestRetentionHours = 168, MaxRetainedRequests = 3 }));
+        Assert.AreEqual(TimeSpan.FromDays(7), store.RequestRetention);
+        for (var index = 1; index <= 5; index++)
+        {
+            store.AddRequest(new MultiRequestStatusItem { EventType = "S7P-ProxyRequest", StatusCode = 200, StatusMessage = $"{index}" });
+        }
+
+        CollectionAssert.AreEqual(new[] { "3", "4", "5" }, store.GetSnapshot().Requests.Select(item => item.StatusMessage).ToArray(),
+            "At the cap the oldest requests are dropped first.");
+        clock.Now = FixedNow.AddDays(7).AddTicks(-1);
+        Assert.AreEqual(3, store.GetSnapshot().Requests.Count, "Requests younger than the retention stay.");
+        clock.Now = FixedNow.AddDays(7).AddTicks(1);
+        Assert.AreEqual(0, store.GetSnapshot().Requests.Count);
+
+        var defaults = new EventHubMonitorStore(clock, Microsoft.Extensions.Options.Options.Create(
+            new EventHubMonitorOptions { RequestRetentionHours = 0, MaxRetainedRequests = 0 }));
+        Assert.AreEqual(TimeSpan.FromHours(1), defaults.RequestRetention);
+        Assert.AreEqual(EventHubMonitorOptions.DefaultMaxRetainedRequests, defaults.MaxRetainedRequests);
+    }
+
+    [TestMethod]
+    public void WindowStats_MatchStoreRuntimeStatsForTheSameRequests()
+    {
+        var store = new EventHubMonitorStore(new FixedTimeProvider(FixedNow));
+        store.AddRequests(new[]
+        {
+            new MultiRequestStatusItem { EventType = "S7P-ProxyRequest", StatusCode = 200, Duration = TimeSpan.FromMilliseconds(100), RequestContentLength = 400 },
+            new MultiRequestStatusItem { EventType = "S7P-ProxyRequest", StatusCode = 503, Duration = TimeSpan.FromMilliseconds(300) },
+            new MultiRequestStatusItem { EventType = "S7P-ProxyRequestExpired" },
+            new MultiRequestStatusItem { EventType = "S7P-BackendRequest", StatusCode = 500, Duration = TimeSpan.FromSeconds(9) },
+            new MultiRequestStatusItem { EventType = "S7P-ProxyRequestEnqueued", IsRunning = true },
+        });
+        var snapshot = store.GetSnapshot();
+        var window = CompanionApp.Observability.RequestWindowStats.Summarize(snapshot.Requests);
+
+        Assert.AreEqual(snapshot.Stats.TotalRequests, window.TotalRequests);
+        Assert.AreEqual(snapshot.Stats.Failed, window.Failed);
+        Assert.AreEqual(snapshot.Stats.SuccessRate, window.SuccessRate, 0.0001);
+        Assert.AreEqual(snapshot.Stats.AvgLatencyMs, window.AvgLatencyMs, 0.0001);
+        Assert.AreEqual(snapshot.Stats.AverageRequestSizeBytes, window.AverageRequestSizeBytes, 0.0001);
+        Assert.AreEqual(3, window.TotalRequests);
+    }
+
     // ── §F.4: label-only and aggregate-only backend reports ──
 
     [TestMethod]

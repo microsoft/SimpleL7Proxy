@@ -23,6 +23,9 @@ public class CompanionAppOptions
     /// <summary>Dev-only: read/write the App Configuration snapshot from disk to skip the live download.</summary>
     public bool BypassConfig { get; set; }
 
+    /// <summary>App Configuration access for the Proxy Configuration editor (<c>CompanionApp:AppConfiguration</c>).</summary>
+    public AppConfigurationAccessSettings AppConfiguration { get; set; } = new();
+
     /// <summary>Config-driven guidance for grouping/customizing published settings (e.g. "Host*" -> "Hosts").</summary>
     public List<AppConfigurationSettingRule> AppConfigurationRules { get; set; } = new();
 
@@ -137,6 +140,16 @@ public sealed class AppConfigurationSettingRule
     public string Match { get; set; } = string.Empty;
 
     public string? Section { get; set; }
+}
+
+/// <summary>
+/// App Configuration access for the Proxy Configuration editor. In read-only mode labels open without staged drafts
+/// and every editing and save control is disabled.
+/// </summary>
+public sealed class AppConfigurationAccessSettings
+{
+    /// <summary>Opens every label read-only. Read-only mode also applies when CompanionApp's identity cannot write to the store.</summary>
+    public bool ReadOnly { get; set; }
 }
 
 /// <summary>

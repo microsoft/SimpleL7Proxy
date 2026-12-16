@@ -15,7 +15,8 @@
         Records with no <code>x-backend-label</code> and no <code>Using &lt;NAME&gt; URL:</code> entry in their
         <code>backendLog</code>. These are the ones the Endpoints card labels with a raw backend URL
         (via the <code>Backend-Host</code> / <code>Host-URL</code> fallback). Click a row to investigate.
-        Records expire from memory after ~1 hour.
+        Records expire from memory after @(CompanionApp.Observability.ObservabilityWindows.Describe(Store.RequestRetention))
+        (<code>CompanionApp:EventHubMonitor:RequestRetentionHours</code>) or when more than @Store.MaxRetainedRequests.ToString("N0") are held.
     </p>
 
     @if (IncompleteItems.Count == 0)
@@ -147,7 +148,10 @@
     {
         var model = ExtractHeaderValue(item.RequestHeadersText, "Model")
             ?? ExtractHeaderValue(item.ResponseHeadersText, "Model");
-        return string.IsNullOrWhiteSpace(model) ? "(unknown)" : model.Trim();
+        return string.IsNullOrWhiteSpace(model)
+            ? CompanionApp.Tokenomics.TokenomicsModelResolver.NoModelLabel(
+                CompanionApp.Observability.ObservabilityRequestProjection.ResolveRoute(item))
+            : model.Trim();
     }
 
     private static string? ExtractHeaderValue(string? headers, string headerName)

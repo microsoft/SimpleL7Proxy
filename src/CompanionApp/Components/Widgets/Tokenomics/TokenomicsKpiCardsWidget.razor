@@ -5,12 +5,17 @@
 <section class="tokenomics-kpis" aria-label="Summary metrics">
     @foreach (var metric in Snapshot.Metrics)
     {
+        var (value, detail) = TokenomicsDashboardSnapshot.SplitLabel(metric.Value);
         <article class="tokenomics-card kpi-card">
             <div class="kpi-heading">
                 <h2>@metric.Name</h2>
                 <span class="kpi-icon @metric.Tone" aria-hidden="true">@metric.Icon</span>
             </div>
-            <p class="kpi-value">@metric.Value</p>
+            <p class="kpi-value">@value</p>
+            @if (detail is not null)
+            {
+                <p class="kpi-detail">@detail</p>
+            }
             @if (!string.IsNullOrEmpty(metric.Change))
             {
                 <p class="kpi-change @metric.ChangeTone">@metric.Change <span>vs. previous period</span></p>
@@ -18,6 +23,10 @@
         </article>
     }
 </section>
+@if (!string.IsNullOrEmpty(Snapshot.SpendNote))
+{
+    <p class="tokenomics-spend-note">@Snapshot.SpendNote</p>
+}
 
 @code {
     [Parameter]

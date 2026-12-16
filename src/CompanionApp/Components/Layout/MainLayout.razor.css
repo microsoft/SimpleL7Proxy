@@ -166,6 +166,11 @@ article.content {
     display: none;
 }
 
+.authentication-status-platform {
+    border-color: #15803d;
+    background: #f0fdf4;
+}
+
 .authentication-status button {
     border: 0;
     background: transparent;

@@ -13,6 +13,7 @@ public sealed class TokenomicsEventReplay : BackgroundService {
     private readonly ILogger<TokenomicsEventReplay> _logger;
     private readonly TimeProvider _timeProvider;
     private readonly AppConfigurationScaffoldService? _appConfiguration;
+    private readonly ApplicationNames _applicationNames;
     private readonly List<ImmutableDictionary<string, string>> _received = [];
     private int _position;
     private readonly object _ingestionLock = new();
@@ -25,12 +26,13 @@ public sealed class TokenomicsEventReplay : BackgroundService {
     /// <summary>Disables synthetic data before file replay; live reading initializes it when the reader starts.</summary>
     public TokenomicsEventReplay(TokenomicsReplayOptions options, TokenomicsDashboardStore store,
         ILogger<TokenomicsEventReplay> logger, TimeProvider? timeProvider = null,
-        AppConfigurationScaffoldService? appConfiguration = null) {
+        AppConfigurationScaffoldService? appConfiguration = null, ApplicationNames? applicationNames = null) {
         _options = options;
         _store = store;
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _appConfiguration = appConfiguration;
+        _applicationNames = applicationNames ?? ApplicationNames.Empty;
         if (_options.FileName is not null) UpdateStore();
     }
 
@@ -177,24 +179,21 @@ public sealed class TokenomicsEventReplay : BackgroundService {
             };
         };
         var anchor = (rangeEnd ?? _timeProvider.GetUtcNow()).ToUniversalTime();
-        DateTimeOffset? windowStart = period switch {
-            TokenomicsPeriod.Hourly => new DateTimeOffset(
-                anchor.Year, anchor.Month, anchor.Day, anchor.Hour, 0, 0, TimeSpan.Zero),
-            TokenomicsPeriod.Daily => new DateTimeOffset(
-                anchor.Year, anchor.Month, anchor.Day, 0, 0, 0, TimeSpan.Zero),
-            TokenomicsPeriod.Monthly => new DateTimeOffset(
-                anchor.Year, anchor.Month, 1, 0, 0, 0, TimeSpan.Zero),
-            _ => null
-        };
-        DateTimeOffset? windowEnd = period switch {
-            TokenomicsPeriod.Hourly => windowStart!.Value.AddHours(1),
-            TokenomicsPeriod.Daily => windowStart!.Value.AddDays(1),
-            TokenomicsPeriod.Monthly => windowStart!.Value.AddMonths(1),
-            _ => null
-        };
-        IReadOnlyList<ImmutableDictionary<string, string>> summaries = _received.Select(fields =>
-            fields.ContainsKey("Workload") || !fields.TryGetValue("Tenant", out var workload)
-                ? fields : fields.SetItem("Workload", workload)).ToArray();
+        (DateTimeOffset Start, DateTimeOffset End)? window = period is { } selectedPeriod ? selectedPeriod.Window(anchor) : null;
+        DateTimeOffset? windowStart = window?.Start;
+        DateTimeOffset? windowEnd = window?.End;
+        string? Application(IReadOnlyDictionary<string, string> fields) =>
+            _applicationNames.Label(fields.GetValueOrDefault("ValidatedCallerAppId"));
+        // Without Workload or Tenant, group by the validated caller app (shown by name), else by the matched route.
+        ImmutableDictionary<string, string> WithWorkload(ImmutableDictionary<string, string> fields) {
+            if (!string.IsNullOrWhiteSpace(fields.GetValueOrDefault("Workload"))) return fields;
+            var workload = fields.GetValueOrDefault("Tenant") is { } tenant && !string.IsNullOrWhiteSpace(tenant)
+                ? tenant
+                : Application(fields)
+                    ?? (string.IsNullOrWhiteSpace(fields.GetValueOrDefault("MatchedRoute")) ? null : fields["MatchedRoute"]);
+            return workload is null ? fields : fields.SetItem("Workload", workload);
+        }
+        IReadOnlyList<ImmutableDictionary<string, string>> summaries = _received.Select(WithWorkload).ToArray();
         if (windowStart is { } startUtc && windowEnd is { } endUtc) {
             summaries = summaries.Where(fields =>
                 DateTimeOffset.TryParse(fields.GetValueOrDefault("TimestampUtc"), culture,
@@ -205,32 +204,20 @@ public sealed class TokenomicsEventReplay : BackgroundService {
 
         string Identity(IReadOnlyDictionary<string, string> fields, string key) =>
             string.IsNullOrWhiteSpace(fields.GetValueOrDefault(key)) ? "(unknown)" : fields[key];
-        string Model(IReadOnlyDictionary<string, string> fields) =>
-            !string.IsNullOrWhiteSpace(fields.GetValueOrDefault("EffectiveModel")) ? fields["EffectiveModel"]
-                : !string.IsNullOrWhiteSpace(fields.GetValueOrDefault("Model")) ? fields["Model"] : Identity(fields, "RequestedModel");
+        string Model(IReadOnlyDictionary<string, string> fields) => TokenomicsModelResolver.Label(fields);
         bool HasUsage(IReadOnlyDictionary<string, string> fields) => TokenomicsReplayOptions.HasCompleteUsage(fields);
-        string? Application(IReadOnlyDictionary<string, string> fields) =>
-            Guid.TryParse(fields.GetValueOrDefault("ValidatedCallerAppId"), out var app) && app != Guid.Empty ? app.ToString("D") : null;
         string Number(double value) => value.ToString("N0", culture);
         DateTimeOffset? Timestamp(IReadOnlyDictionary<string, string> fields) =>
             DateTimeOffset.TryParse(fields.GetValueOrDefault("TimestampUtc"), culture,
                 DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var timestamp)
                 ? timestamp
                 : null;
-        DateTimeOffset Bucket(DateTimeOffset timestamp) {
-            var utc = timestamp.UtcDateTime;
-            return period switch {
-                TokenomicsPeriod.Hourly => new DateTimeOffset(
-                    utc.Year, utc.Month, utc.Day, utc.Hour, utc.Minute, 0, TimeSpan.Zero),
-                TokenomicsPeriod.Daily => new DateTimeOffset(
-                    utc.Year, utc.Month, utc.Day, utc.Hour, 0, 0, TimeSpan.Zero),
-                _ => new DateTimeOffset(utc.Year, utc.Month, utc.Day, 0, 0, 0, TimeSpan.Zero)
-            };
-        }
+        // Unfiltered snapshots bucket by day, like the monthly period.
+        DateTimeOffset Bucket(DateTimeOffset timestamp) => (period ?? TokenomicsPeriod.Monthly).BucketStart(timestamp);
         string BucketLabel(DateTimeOffset timestamp) => period switch {
             TokenomicsPeriod.Hourly => timestamp.ToString("mm", culture),
-            TokenomicsPeriod.Daily => timestamp.ToString("HH", culture),
-            TokenomicsPeriod.Monthly => timestamp.Day.ToString(culture),
+            TokenomicsPeriod.Daily or TokenomicsPeriod.Last24Hours => timestamp.ToString("HH", culture),
+            TokenomicsPeriod.Monthly or TokenomicsPeriod.Last7Days => timestamp.Day.ToString(culture),
             _ => timestamp.ToString("yyyy-MM-dd", culture)
         };
         var outcomes = summaries.Where(fields => fields["RecordKind"] == "RequestOutcome")
@@ -267,11 +254,17 @@ public sealed class TokenomicsEventReplay : BackgroundService {
             return group.Length == 0 ? "0" : !group.Any(HasUsage) ? "Unknown"
                 : Number(value) + (group.All(HasUsage) ? "" : " (partial)");
         }
+        bool Priced(IReadOnlyDictionary<string, string> fields) => HasUsage(fields) && prices.ContainsKey(Model(fields));
+        // Priced and unpriced parts are reported separately so a partial estimate is never shown as the whole.
         string SpendLabel(IEnumerable<ImmutableDictionary<string, string>> records, decimal value) {
             var group = records.ToArray();
-            bool Priced(ImmutableDictionary<string, string> fields) => HasUsage(fields) && prices.ContainsKey(Model(fields));
-            return !group.Any(Priced) ? "Unavailable"
-                : money(value) + (group.All(Priced) ? "" : " (partial)");
+            if (!hasPriceData || group.Length == 0) return "Unavailable";
+            var unpriced = group.Where(fields => !Priced(fields)).ToArray();
+            if (unpriced.Length == 0) return money(value);
+            var unpricedTokens = unpriced.Sum(Total);
+            var unpricedText = FormattableString.Invariant($"{unpriced.Length:N0} {(unpriced.Length == 1 ? "call" : "calls")}")
+                + (unpricedTokens > 0 ? $" / {FormatTokenTick(unpricedTokens)} tokens" : "") + " unpriced";
+            return unpriced.Length == group.Length ? unpricedText : $"{money(value)} priced · {unpricedText}";
         }
         var requests = summaries.Select(fields => fields["MID"]).Distinct(StringComparer.Ordinal).Count();
         var throttles = outcomes.Where(fields => TokenomicsReplayOptions.GetStatus(fields) == 429).Select(fields => fields["MID"])
@@ -287,13 +280,9 @@ public sealed class TokenomicsEventReplay : BackgroundService {
                 Outcomes: group.Count(),
                 Unknown: group.Count(entry => !HasUsage(entry.Fields)),
                 Priced: group.All(entry => HasUsage(entry.Fields) && prices.ContainsKey(Model(entry.Fields)))));
-        IEnumerable<DateTimeOffset> trendBuckets = period switch {
-            TokenomicsPeriod.Hourly => Enumerable.Range(0, 60).Select(index => windowStart!.Value.AddMinutes(index)),
-            TokenomicsPeriod.Daily => Enumerable.Range(0, 24).Select(index => windowStart!.Value.AddHours(index)),
-            TokenomicsPeriod.Monthly => Enumerable.Range(0, DateTime.DaysInMonth(anchor.Year, anchor.Month))
-                .Select(index => windowStart!.Value.AddDays(index)),
-            _ => trendByBucket.Keys.OrderBy(timestamp => timestamp)
-        };
+        IEnumerable<DateTimeOffset> trendBuckets = period is { } bucketPeriod
+            ? bucketPeriod.Buckets(anchor)
+            : trendByBucket.Keys.OrderBy(timestamp => timestamp);
         var orderedTrendBuckets = trendBuckets.ToArray();
         string TrendLabel(DateTimeOffset timestamp) => timestamp == DateTimeOffset.MinValue ? "Undated" : BucketLabel(timestamp);
         var unknownUsageCounts = orderedTrendBuckets
@@ -392,11 +381,10 @@ public sealed class TokenomicsEventReplay : BackgroundService {
         string[] colors = ["#287cf0", "#31c1df", "#48c58a", "#9652ef", "#ffa21b", "#9ba9c1"];
         string[] modelColors = ["model-blue", "model-cyan", "model-green", "model-purple", "model-orange", "model-gray"];
         string[] barColors = ["bar-blue", "bar-cyan", "bar-green", "bar-purple", "bar-orange", "bar-gray"];
-        var modelNames = summaries.SelectMany(fields => {
-            var names = new[] { "Model", "RequestedModel", "EffectiveModel", "ModelBefore", "ModelAfter" }
-                .Select(key => fields.GetValueOrDefault(key)).Where(name => !string.IsNullOrWhiteSpace(name)).Cast<string>().ToArray();
-            return names.Length == 0 ? new[] { "(unknown)" } : names;
-        }).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+        var modelNames = summaries.SelectMany(fields => new[] { "Model", "RequestedModel", "EffectiveModel", "ModelBefore", "ModelAfter" }
+            .Select(key => fields.GetValueOrDefault(key)).Where(name => !string.IsNullOrWhiteSpace(name)).Cast<string>()
+            .Append(Model(fields)))
+            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
         var start = 0.0;
         var stops = new List<string>();
         var models = modelNames.Select((name, index) => {
@@ -464,26 +452,22 @@ public sealed class TokenomicsEventReplay : BackgroundService {
                     Color: quotaPercent >= 75 ? "bar-red" : quotaPercent >= 50 ? "bar-orange" : "bar-green");
             }).ToImmutableArray()
             : [];
-        var periodLabel = period switch {
-            TokenomicsPeriod.Hourly => "Current UTC hour",
-            TokenomicsPeriod.Daily => "Today in UTC",
-            TokenomicsPeriod.Monthly => "Current UTC month",
-            _ => null
-        };
+        var periodLabel = period?.DisplayName();
         var snapshotLabel = _options.FileName is null
             ? periodLabel is null
                 ? FormattableString.Invariant($"Event Hub · {_received.Count:N0} summaries · latest {LiveRecordLimit:N0} retained")
-                : FormattableString.Invariant($"Event Hub · {summaries.Count:N0} summaries · {periodLabel.ToLowerInvariant()} · {_received.Count:N0} retained")
+                : FormattableString.Invariant($"Event Hub · {summaries.Count:N0} summaries · {periodLabel} · {_received.Count:N0} retained")
             : periodLabel is null
                 ? $"Local replay · {_position}/{_options.Events.Length} events" + (_position == _options.Events.Length ? " · EOF" : "")
-                : $"Local replay · {summaries.Count:N0} summaries · {periodLabel.ToLowerInvariant()}";
+                : $"Local replay · {summaries.Count:N0} summaries · {periodLabel}";
         var trendInterval = period switch {
             TokenomicsPeriod.Hourly => "per-minute",
-            TokenomicsPeriod.Daily => "hourly",
+            TokenomicsPeriod.Daily or TokenomicsPeriod.Last24Hours => "hourly",
             _ => "daily"
         };
         return new TokenomicsDashboardSnapshot {
             SnapshotLabel = snapshotLabel,
+            RangeEndUtc = period is null ? null : anchor,
             TimePeriods = [periodLabel ?? (_options.FileName is null ? "Retained events" : "Replay to date")],
             Tenants = summaries.Select(fields => Identity(fields, "Workload")).Distinct().Order(StringComparer.Ordinal).Prepend("All workloads").ToImmutableArray(),
             UserFilters = users.Select(user => user.Name).Distinct().Prepend("All users").ToImmutableArray(),
@@ -507,6 +491,9 @@ public sealed class TokenomicsEventReplay : BackgroundService {
                 trendByBucket.GetValueOrDefault(timestamp) is { Outcomes: > 0, Priced: false }),
             SpendSegments = spendSegments.ToImmutable(),
             UsageCoverage = $"{outcomes.Count(HasUsage)} of {outcomes.Length} outcomes have complete usage; unknown/partial usage is not zero.",
+            SpendNote = hasPriceData
+                ? "Spend is an estimate from the current label's model prices; it excludes the cache-write premium."
+                : string.Empty,
             Applications = outcomes.Where(fields => Application(fields) != null)
                 .GroupBy(fields => Application(fields)!, StringComparer.Ordinal).OrderBy(group => group.Key, StringComparer.Ordinal)
                 .Select(group => (group.Key, group.Count(), CountLabel(group, group.Sum(Total)), SpendLabel(group, group.Sum(spend)))).ToImmutableArray(),
@@ -514,10 +501,14 @@ public sealed class TokenomicsEventReplay : BackgroundService {
             HasPriceData = hasPriceData,
             HasQuotaData = hasQuotaData,
             TrendDescription = hasPriceData
-                ? $"Recorded {trendInterval} input (excluding cached), cached input, output tokens and calculated spend in UTC"
+                ? $"Recorded {trendInterval} input (excluding cached), cached input, output tokens and calculated spend in UTC; spend excludes the cache-write premium"
                 : $"Recorded {trendInterval} input (excluding cached), cached input and output tokens in UTC; no price data",
             SpendLine = spendLine,
             TotalTokens = CountLabel(outcomes, total), Models = models,
+            ModelSpend = hasPriceData
+                ? modelNames.Where(name => outcomesByModel[name].Any()).ToImmutableDictionary(
+                    name => name, name => SpendLabel(outcomesByModel[name], outcomesByModel[name].Sum(spend)), StringComparer.Ordinal)
+                : ImmutableDictionary<string, string>.Empty.WithComparers(StringComparer.Ordinal),
             ModelDescription = outcomes.Any(fields => !HasUsage(fields)) ? "Unknown/partial usage; token shares are not complete."
                 : total == 0 ? "No recorded token usage" : string.Join(", ", models.Select(model => $"{model.Name} {model.Share}")),
             ModelGradient = stops.Count == 0 || outcomes.Any(fields => !HasUsage(fields))

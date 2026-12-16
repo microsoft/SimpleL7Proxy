@@ -2,6 +2,20 @@
 @using Microsoft.AspNetCore.Components
 
 <div class="eventhub-top-filters">
+    @if (WindowOptions.Count > 0)
+    {
+        <div class="eventhub-top-filter-field">
+            <select class="form-select form-select-sm eventhub-top-filter-select"
+                    aria-label="Time window" title="@WindowTitle" value="@SelectedWindow"
+                    @onchange="args => SelectedWindowChanged.InvokeAsync(args.Value?.ToString() ?? string.Empty)">
+                @foreach (var option in WindowOptions)
+                {
+                    <option value="@option">@option</option>
+                }
+            </select>
+        </div>
+    }
+
     <div class="eventhub-top-filter-field">
         <select id="@EnvironmentSelectId"
                 class="form-select form-select-sm eventhub-top-filter-select"
@@ -157,6 +171,20 @@
 
     [Parameter]
     public EventCallback<string> SelectedModelChanged { get; set; }
+
+    /// <summary>Time window labels; the window select is hidden when empty.</summary>
+    [Parameter]
+    public IReadOnlyList<string> WindowOptions { get; set; } = Array.Empty<string>();
+
+    [Parameter]
+    public string SelectedWindow { get; set; } = string.Empty;
+
+    [Parameter]
+    public EventCallback<string> SelectedWindowChanged { get; set; }
+
+    /// <summary>Tooltip for the window select, such as the configured request retention.</summary>
+    [Parameter]
+    public string? WindowTitle { get; set; }
 
     private Task HandleEnvironmentChanged(ChangeEventArgs args)
     {

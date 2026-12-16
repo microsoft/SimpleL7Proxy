@@ -126,6 +126,7 @@ internal static partial class Program
             "oauth2" => "OAuth2",
             "github" => "GitHub",
             "google" => "Google",
+            "platform" => CompanionApp.Authentication.PlatformAuthenticationHandler.SchemeName,
             _ => configuredAuthenticationProvider
         };
         if (authenticationEnabled && authenticationProvider.Equals("None", StringComparison.OrdinalIgnoreCase))
@@ -140,8 +141,8 @@ internal static partial class Program
             var unauthorizedRedirectUrl = authenticationSection["UnauthorizedRedirectUrl"] ?? "/access-denied";
             var authenticationBuilder = builder.Services.AddAuthentication(options =>
             {
-                options.DefaultScheme = authenticationProvider.Equals("OAuth2", StringComparison.OrdinalIgnoreCase)
-                    ? "OAuth2"
+                options.DefaultScheme = authenticationProvider is "OAuth2" or CompanionApp.Authentication.PlatformAuthenticationHandler.SchemeName
+                    ? authenticationProvider
                     : cookieScheme;
                 options.DefaultChallengeScheme = authenticationProvider;
             });
@@ -389,6 +390,11 @@ internal static partial class Program
                         };
                     });
                     break;
+                case "platform":
+                    // Trusts Easy Auth headers; the app must be reachable only through platform authentication.
+                    authenticationBuilder.AddScheme<AuthenticationSchemeOptions, CompanionApp.Authentication.PlatformAuthenticationHandler>(
+                        CompanionApp.Authentication.PlatformAuthenticationHandler.SchemeName, _ => { });
+                    break;
                 default:
                     throw new InvalidOperationException($"Unsupported CompanionApp authentication provider: {authenticationProvider}");
             }
@@ -436,6 +442,8 @@ internal static partial class Program
         builder.Services.AddSingleton<ChatHistoryStore>();
         builder.Services.AddSingleton<ChatConversationStore>();
         builder.Services.AddSingleton<EventHubMonitorStore>();
+        builder.Services.AddSingleton(services => ApplicationNames.FromConfiguration(
+            builder.Configuration, services.GetRequiredService<ILogger<ApplicationNames>>()));
 
         TokenomicsStartup.ConfigureServices(builder, replayOptions, uiOnly);
         builder.Services.AddSingleton<CompanionApp.Observability.ObservabilityDashboardStore>();
@@ -488,28 +496,38 @@ internal static partial class Program
             "oauth2" => "OAuth2",
             "github" => "GitHub",
             "google" => "Google",
+            "platform" => CompanionApp.Authentication.PlatformAuthenticationHandler.SchemeName,
             _ => configuredAuthenticationProvider
         };
         var loginUrl = authenticationSection["LoginUrl"] ?? "/login";
         var logoutUrl = authenticationSection["LogoutUrl"] ?? "/logout";
         var unauthorizedRedirectUrl = authenticationSection["UnauthorizedRedirectUrl"] ?? "/access-denied";
         var postLogoutRedirectUrl = authenticationSection["PostLogoutRedirectUrl"] ?? "/";
+        var platformAuthentication = authenticationProvider == CompanionApp.Authentication.PlatformAuthenticationHandler.SchemeName;
         if (authenticationEnabled)
         {
             app.UseAuthentication();
             app.UseAuthorization();
             app.MapGet(loginUrl, async (HttpContext context, string? returnUrl) =>
             {
-                if (authenticationProvider.Equals("OAuth2", StringComparison.OrdinalIgnoreCase))
-                {
-                    return Results.Unauthorized();
-                }
-
                 var redirectUrl = !string.IsNullOrWhiteSpace(returnUrl)
                     && returnUrl.StartsWith('/')
                     && !returnUrl.StartsWith("//", StringComparison.Ordinal)
                     ? returnUrl
                     : "/";
+                if (platformAuthentication)
+                {
+                    // The platform signs users in before requests reach the app.
+                    return context.User.Identity?.IsAuthenticated == true
+                        ? Results.LocalRedirect(redirectUrl)
+                        : Results.Unauthorized();
+                }
+
+                if (authenticationProvider.Equals("OAuth2", StringComparison.OrdinalIgnoreCase))
+                {
+                    return Results.Unauthorized();
+                }
+
                 await context.ChallengeAsync(authenticationProvider, new AuthenticationProperties
                 {
                     RedirectUri = redirectUrl
@@ -518,6 +536,11 @@ internal static partial class Program
             }).AllowAnonymous();
             app.MapGet(logoutUrl, async (HttpContext context) =>
             {
+                if (platformAuthentication)
+                {
+                    return Results.Redirect("/.auth/logout?post_logout_redirect_uri=" + Uri.EscapeDataString(postLogoutRedirectUrl));
+                }
+
                 await context.SignOutAsync("CompanionAppCookie", new AuthenticationProperties
                 {
                     RedirectUri = postLogoutRedirectUrl
