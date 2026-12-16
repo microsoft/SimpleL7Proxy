@@ -9,6 +9,7 @@ Choose one provider:
 | `Github` | Users have GitHub identities (developer or open-source deployments). | Browser sign-in → session cookie. Allowlist by user, org, or team. |
 | `Google` | Users belong to a Google Workspace domain. | Browser sign-in → session cookie. Allowlist by email or domain. |
 | `OAuth2` | A machine caller already has a signed JWT. | Each request carries `Authorization: Bearer <jwt>`. No browser sign-in. |
+| `Platform` | The app runs behind Azure Container Apps or App Service authentication ("Easy Auth"). | The platform signs users in and injects `X-MS-CLIENT-PRINCIPAL` headers; Companion App trusts them. No app-level sign-in. |
 
 **Rules that apply to every provider:**
 
@@ -186,6 +187,30 @@ Authorization: Bearer <signed-jwt>
 - Signature, issuer, audience, and lifetime are always validated. Do not disable them.
 - Use `RequiredClaims` to restrict access. Without it, any valid token for the audience is accepted.
 
+## Configure Platform Authentication (Easy Auth)
+
+Platform mode trusts the signed-in user that Azure Container Apps or App Service authentication passes to the app. **Use it only when every request reaches Companion App through platform authentication**: the platform removes client-supplied `X-MS-CLIENT-PRINCIPAL*` headers, but any path around it lets a caller set them and impersonate a user.
+
+```env
+CompanionApp__Authentication__Enabled=true
+CompanionApp__Authentication__Provider=Platform
+```
+
+1. Turn on the platform's authentication for the app, for example with Microsoft Entra ID, and set unauthenticated requests to **Require authentication** (redirect to the sign-in page or return `401`). Restrict who can sign in on the identity provider side, for example with an Entra app assignment.
+2. Keep the app reachable only through the main HTTP ingress: disable `allowInsecure`, expose no additional TCP ports, and allow no other route to the container port. Platform authentication does not cover additional TCP ports.
+3. Set the two variables above and restart Companion App.
+
+| Request | Result |
+|---|---|
+| `X-MS-CLIENT-PRINCIPAL` (Base64 JSON) or `X-MS-CLIENT-PRINCIPAL-ID` present | Signed in. The name comes from the principal's `name_typ` claim, else `X-MS-CLIENT-PRINCIPAL-NAME`. |
+| Neither header present | Unauthenticated; Companion App returns `401`. A display name alone is not accepted. |
+| Malformed principal header | Rejected with `401` and a warning log. |
+
+The banner shows `Authentication: Platform (Entra ID)`, or the platform's other identity provider, and the signed-in name. The unauthenticated warning never appears in this mode. `/logout` redirects to the platform's `/.auth/logout`; `/login` returns `401` unless the platform has already signed the user in.
+
+> [!WARNING]
+> Companion App cannot verify that these headers came from the platform. Enabling `Platform` on an app that is also reachable without platform authentication, including a local run, lets anyone send the headers.
+
 ## Configuration Reference
 
 All keys are under `CompanionApp__Authentication__`.
@@ -193,7 +218,7 @@ All keys are under `CompanionApp__Authentication__`.
 | Setting | Default | Purpose |
 |---|---|---|
 | `Enabled` | `false` | Turns access enforcement on. |
-| `Provider` | `None` | `Github`, `Google`, or `OAuth2`. |
+| `Provider` | `None` | `Github`, `Google`, `OAuth2`, or `Platform`. |
 | `LoginUrl` | `/login` | Starts browser sign-in. |
 | `LogoutUrl` | `/logout` | Clears the session. |
 | `UnauthorizedRedirectUrl` | `/access-denied` | Shown to a signed-in user who fails the allowlists. |
@@ -218,6 +243,9 @@ curl -I http://localhost:5259/
 # OAuth2: expect 401 without a token, 200 with a valid one
 curl -I http://localhost:5259/
 curl -I -H "Authorization: Bearer <signed-jwt>" http://localhost:5259/
+
+# Platform, through the app's public URL: expect the platform's sign-in redirect or 401
+curl -I https://<companion-host>/
 ```
 
 | Result | Expected log or behavior |
@@ -225,6 +253,7 @@ curl -I -H "Authorization: Bearer <signed-jwt>" http://localhost:5259/
 | GitHub sign-in succeeds | `User authenticated: <github-login> via GitHub.` |
 | Google sign-in succeeds | `User authenticated: <email> via Google.` |
 | Bearer token accepted | `User authenticated: <subject> via OAuth2.` |
+| Platform sign-in succeeds | The banner shows `Authentication: Platform (Entra ID)` and the signed-in name |
 | Signed in, but not on an allowlist | Redirect to `/access-denied` |
 | Unauthenticated warning banner | Appears only when `Enabled=false`. Dismissing it hides it in that browser, across tabs, restarts and in-app navigation, until the browser's local storage for the site is cleared |
 
@@ -244,7 +273,8 @@ curl -I -H "Authorization: Bearer <signed-jwt>" http://localhost:5259/
 ## Security Checklist
 
 - [ ] `Enabled=true`, and the startup log shows `Authentication enabled: provider ...`.
-- [ ] At least one allowlist (GitHub or Google) or `RequiredClaims` entry (OAuth2) is configured.
+- [ ] At least one allowlist (GitHub or Google) or `RequiredClaims` entry (OAuth2) is configured. For `Platform`, sign-in is restricted at the identity provider.
 - [ ] Client secrets are in Container App secrets or a secret store. Exposed secrets have been revoked.
 - [ ] Deployed callbacks use exact HTTPS URLs.
 - [ ] The container is reachable only through ingress. If clients can reach it directly, they can fake `X-Forwarded-*` headers.
+- [ ] Platform: platform authentication requires sign-in on the main ingress, `allowInsecure` is off, and no additional TCP port or other route reaches the container. Otherwise callers can fake `X-MS-CLIENT-PRINCIPAL*` headers.
