@@ -11,9 +11,19 @@
     <ul class="horizontal-bars spend-bars">
         @foreach (var tenant in Snapshot.TenantSpend)
         {
-            <li><span>@tenant.Name</span><div class="horizontal-track"><i class="@tenant.Color" style="width: @tenant.Width"></i></div><strong>@tenant.Amount</strong></li>
+            var (amount, detail) = TokenomicsDashboardSnapshot.SplitLabel(tenant.Amount);
+            <li title="@tenant.Amount"><span>@tenant.Name</span><div class="horizontal-track"><i class="@tenant.Color" style="width: @tenant.Width"></i></div><strong>@amount</strong>
+                @if (detail is not null)
+                {
+                    <small class="spend-detail">@detail</small>
+                }
+            </li>
         }
     </ul>
+    @if (!Snapshot.TenantSpend.IsEmpty && !string.IsNullOrEmpty(Snapshot.SpendNote))
+    {
+        <p class="tokenomics-spend-note">@Snapshot.SpendNote</p>
+    }
 </article>
 
 @code {

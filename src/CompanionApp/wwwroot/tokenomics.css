@@ -212,6 +212,19 @@
     font-weight: 400;
 }
 
+.kpi-detail {
+    margin: 0.25rem 0 0;
+    color: var(--muted);
+    font-size: 0.7rem;
+    line-height: 1.25;
+}
+
+.tokenomics-spend-note {
+    margin: 0;
+    color: var(--muted);
+    font-size: 0.68rem;
+}
+
 .positive { color: #0d9c65; }
 .negative { color: #ef3932; }
 
@@ -544,6 +557,7 @@
 .model-legend strong { font-weight: 500; white-space: nowrap; }
 .model-legend small { color: var(--muted); font-size: 0.6rem; }
 .model-legend i { width: 0.65rem; height: 0.65rem; border-radius: 50%; }
+.model-legend li > .model-spend { grid-column: 2 / -1; overflow: visible; color: var(--muted); font-size: 0.6rem; white-space: normal; }
 .model-blue { background: #287cf0; }
 .model-cyan { background: #31c1df; }
 .model-green { background: #48c58a; }
@@ -555,6 +569,7 @@
 .horizontal-bars li { display: grid; grid-template-columns: minmax(4.5rem, 6.3rem) minmax(2rem, 1fr) auto; align-items: center; gap: 0.45rem; font-size: 0.7rem; }
 .horizontal-bars li > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .horizontal-bars strong { font-size: 0.68rem; font-weight: 500; white-space: nowrap; }
+.horizontal-bars .spend-detail { grid-column: 1 / -1; color: var(--muted); font-size: 0.62rem; text-align: right; }
 .horizontal-track { height: 0.95rem; overflow: hidden; border-radius: 2px; background: #e9edf3; }
 .horizontal-track i { display: block; height: 100%; }
 .bar-blue { background: #398cf1; }

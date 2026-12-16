@@ -73,7 +73,8 @@ public sealed class TokenomicsReplayTests {
         Assert.AreEqual(app, snapshot.Applications.Single().Name);
         Assert.AreEqual(4, snapshot.Applications.Single().Requests);
         Assert.AreEqual("120 (partial)", snapshot.Applications.Single().Tokens);
-        Assert.AreEqual("Unavailable", snapshot.Applications.Single().Spend);
+        Assert.AreEqual("4 calls / 120 tokens unpriced", snapshot.Applications.Single().Spend,
+            "Sample prices exist but cover none of these models, so every call is reported as unpriced.");
         Assert.IsTrue(snapshot.UnknownUsageBuckets.Count > 0);
         Assert.IsTrue(snapshot.SpendLine.IsEmpty);
         Assert.AreEqual("conic-gradient(#9ba9c1 0% 100%)", snapshot.ModelGradient);
@@ -84,7 +85,7 @@ public sealed class TokenomicsReplayTests {
                 ["known"] = new() { Input = 1m, CachedInput = 0.1m, Output = 2m },
                 ["zero"] = new() { Input = 1m, CachedInput = 0.1m, Output = 2m }
             }, null])!;
-        Assert.AreEqual("$117.50 (partial)", priced.Applications.Single().Spend);
+        Assert.AreEqual("$117.50 priced · 2 calls unpriced", priced.Applications.Single().Spend);
         Assert.IsTrue(priced.SpendLine.IsEmpty, "Do not draw measured spend through a partially observed bucket.");
         Assert.IsFalse(priced.ConnectSpendPoints);
 
@@ -103,7 +104,7 @@ public sealed class TokenomicsReplayTests {
         }));
 #pragma warning restore BL0006
         StringAssert.Contains(rendered, "Applications");
-        StringAssert.Contains(rendered, "$117.50 (partial)");
+        StringAssert.Contains(rendered, "$117.50 priced · 2 calls unpriced");
         Assert.IsFalse(rendered[..rendered.IndexOf("Applications", StringComparison.Ordinal)].Contains(app));
     }
 
@@ -1222,6 +1223,41 @@ public sealed class TokenomicsReplayTests {
         Assert.IsNull(names.Label(null));
     }
 
+    [TestMethod]
+    public async Task Spend_ReportsPricedAndUnpricedPartsSeparately() {
+        const string noModel = "(no model) · Path_contoso";
+        var (store, replay) = await ReplayAsync([
+            Event("priced", "RequestOutcome", model: "priced-model"),
+            Edited(Event("unpriced", "RequestOutcome", input: "13868", cached: "0", output: "18"), fields => {
+                fields.Remove("RequestedModel");
+                fields.Remove("EffectiveModel");
+                fields["MatchedRoute"] = "Path_contoso";
+            })
+        ]);
+        using (store)
+        using (replay) {
+            var snapshot = (TokenomicsDashboardSnapshot)typeof(TokenomicsEventReplay)
+                .GetMethod("CreateSnapshot", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(replay, [null, null, new Dictionary<string, ModelTokenPricing> {
+                    ["priced-model"] = new() { Input = 0.01m, CachedInput = 0.01m, Output = 0.01m }
+                }, null])!;
+            const string total = "$1.20 priced · 1 call / 13.9K tokens unpriced";
+            Assert.AreEqual(total, snapshot.Metrics.Single(metric => metric.Name.EndsWith("Spend (USD)", StringComparison.Ordinal)).Value);
+            Assert.AreEqual(total, snapshot.TenantSpend.Single().Amount);
+            Assert.AreEqual("$1.20", snapshot.ModelSpend["priced-model"]);
+            Assert.AreEqual("1 call / 13.9K tokens unpriced", snapshot.ModelSpend[noModel]);
+            StringAssert.Contains(snapshot.SpendNote, "excludes the cache-write premium");
+
+            var kpis = RenderWidget<CompanionApp.Components.Widgets.Tokenomics.TokenomicsKpiCardsWidget>(snapshot);
+            StringAssert.Contains(kpis, "<p class=\"kpi-value\"[$1.20 priced]");
+            StringAssert.Contains(kpis, "<p class=\"kpi-detail\"[1 call / 13.9K tokens unpriced]");
+            StringAssert.Contains(kpis, "[Spend is an estimate from the current label's model prices; it excludes the cache-write premium.]");
+            StringAssert.Contains(RenderWidget<CompanionApp.Components.Widgets.Tokenomics.TokenomicsModelBreakdownWidget>(snapshot),
+                "<span class=\"model-spend\"[1 call / 13.9K tokens unpriced]");
+        }
+        Assert.AreEqual(("$1.20", (string?)null), TokenomicsDashboardSnapshot.SplitLabel("$1.20"));
+    }
+
     private async Task<(TokenomicsDashboardStore Store, TokenomicsEventReplay Replay)> ReplayAsync(IEnumerable<string> records,
         ApplicationNames? applicationNames = null) {
         var store = new TokenomicsDashboardStore();
@@ -1266,14 +1302,17 @@ public sealed class TokenomicsReplayTests {
     }
 
     /// <summary>Flattens compiled Razor frames into element, attribute and [text] tokens without starting a renderer.</summary>
-    private static string RenderQuotaBudgetWidget(TokenomicsDashboardSnapshot snapshot, string tab) {
-        var widget = new CompanionApp.Components.Widgets.Tokenomics.TokenomicsQuotaBudgetWidget();
-        Microsoft.AspNetCore.Components.ParameterView.FromDictionary(new Dictionary<string, object?> {
-            ["Snapshot"] = snapshot, ["SelectedTab"] = tab
-        }).SetParameterProperties(widget);
+    private static string RenderQuotaBudgetWidget(TokenomicsDashboardSnapshot snapshot, string tab) =>
+        RenderWidget<CompanionApp.Components.Widgets.Tokenomics.TokenomicsQuotaBudgetWidget>(snapshot, ("SelectedTab", tab));
+
+    private static string RenderWidget<T>(TokenomicsDashboardSnapshot snapshot, params (string Name, object? Value)[] parameters)
+        where T : Microsoft.AspNetCore.Components.ComponentBase, new() {
+        var widget = new T();
+        var values = new Dictionary<string, object?> { ["Snapshot"] = snapshot };
+        foreach (var (name, value) in parameters) values[name] = value;
+        Microsoft.AspNetCore.Components.ParameterView.FromDictionary(values).SetParameterProperties(widget);
         using var builder = new Microsoft.AspNetCore.Components.Rendering.RenderTreeBuilder();
-        typeof(CompanionApp.Components.Widgets.Tokenomics.TokenomicsQuotaBudgetWidget)
-            .GetMethod("BuildRenderTree", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(widget, [builder]);
+        typeof(T).GetMethod("BuildRenderTree", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(widget, [builder]);
 #pragma warning disable BL0006 // Inspect the compiled Razor output without starting an interactive server.
         var frames = builder.GetFrames();
         return string.Concat(frames.Array.Take(frames.Count).Select(frame => frame.FrameType switch {

@@ -11,7 +11,12 @@
         <ul class="model-legend">
             @foreach (var model in Snapshot.Models)
             {
-                <li><i class="@model.Color"></i><span>@model.Name</span><strong>@model.Tokens <small>(@model.Share)</small></strong></li>
+                <li><i class="@model.Color"></i><span>@model.Name</span><strong>@model.Tokens <small>(@model.Share)</small></strong>
+                    @if (Snapshot.ModelSpend.TryGetValue(model.Name, out var spend))
+                    {
+                        <span class="model-spend">@spend</span>
+                    }
+                </li>
             }
         </ul>
     </div>

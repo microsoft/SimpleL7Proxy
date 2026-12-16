@@ -274,11 +274,17 @@ public sealed class TokenomicsEventReplay : BackgroundService {
             return group.Length == 0 ? "0" : !group.Any(HasUsage) ? "Unknown"
                 : Number(value) + (group.All(HasUsage) ? "" : " (partial)");
         }
+        bool Priced(IReadOnlyDictionary<string, string> fields) => HasUsage(fields) && prices.ContainsKey(Model(fields));
+        // Priced and unpriced parts are reported separately so a partial estimate is never shown as the whole.
         string SpendLabel(IEnumerable<ImmutableDictionary<string, string>> records, decimal value) {
             var group = records.ToArray();
-            bool Priced(ImmutableDictionary<string, string> fields) => HasUsage(fields) && prices.ContainsKey(Model(fields));
-            return !group.Any(Priced) ? "Unavailable"
-                : money(value) + (group.All(Priced) ? "" : " (partial)");
+            if (!hasPriceData || group.Length == 0) return "Unavailable";
+            var unpriced = group.Where(fields => !Priced(fields)).ToArray();
+            if (unpriced.Length == 0) return money(value);
+            var unpricedTokens = unpriced.Sum(Total);
+            var unpricedText = FormattableString.Invariant($"{unpriced.Length:N0} {(unpriced.Length == 1 ? "call" : "calls")}")
+                + (unpricedTokens > 0 ? $" / {FormatTokenTick(unpricedTokens)} tokens" : "") + " unpriced";
+            return unpriced.Length == group.Length ? unpricedText : $"{money(value)} priced · {unpricedText}";
         }
         var requests = summaries.Select(fields => fields["MID"]).Distinct(StringComparer.Ordinal).Count();
         var throttles = outcomes.Where(fields => TokenomicsReplayOptions.GetStatus(fields) == 429).Select(fields => fields["MID"])
@@ -513,6 +519,9 @@ public sealed class TokenomicsEventReplay : BackgroundService {
                 trendByBucket.GetValueOrDefault(timestamp) is { Outcomes: > 0, Priced: false }),
             SpendSegments = spendSegments.ToImmutable(),
             UsageCoverage = $"{outcomes.Count(HasUsage)} of {outcomes.Length} outcomes have complete usage; unknown/partial usage is not zero.",
+            SpendNote = hasPriceData
+                ? "Spend is an estimate from the current label's model prices; it excludes the cache-write premium."
+                : string.Empty,
             Applications = outcomes.Where(fields => Application(fields) != null)
                 .GroupBy(fields => Application(fields)!, StringComparer.Ordinal).OrderBy(group => group.Key, StringComparer.Ordinal)
                 .Select(group => (group.Key, group.Count(), CountLabel(group, group.Sum(Total)), SpendLabel(group, group.Sum(spend)))).ToImmutableArray(),
@@ -520,10 +529,14 @@ public sealed class TokenomicsEventReplay : BackgroundService {
             HasPriceData = hasPriceData,
             HasQuotaData = hasQuotaData,
             TrendDescription = hasPriceData
-                ? $"Recorded {trendInterval} input (excluding cached), cached input, output tokens and calculated spend in UTC"
+                ? $"Recorded {trendInterval} input (excluding cached), cached input, output tokens and calculated spend in UTC; spend excludes the cache-write premium"
                 : $"Recorded {trendInterval} input (excluding cached), cached input and output tokens in UTC; no price data",
             SpendLine = spendLine,
             TotalTokens = CountLabel(outcomes, total), Models = models,
+            ModelSpend = hasPriceData
+                ? modelNames.Where(name => outcomesByModel[name].Any()).ToImmutableDictionary(
+                    name => name, name => SpendLabel(outcomesByModel[name], outcomesByModel[name].Sum(spend)), StringComparer.Ordinal)
+                : ImmutableDictionary<string, string>.Empty.WithComparers(StringComparer.Ordinal),
             ModelDescription = outcomes.Any(fields => !HasUsage(fields)) ? "Unknown/partial usage; token shares are not complete."
                 : total == 0 ? "No recorded token usage" : string.Join(", ", models.Select(model => $"{model.Name} {model.Share}")),
             ModelGradient = stops.Count == 0 || outcomes.Any(fields => !HasUsage(fields))
