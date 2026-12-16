@@ -75,6 +75,18 @@ public class ProxyConfig
     public List<string> EventModelLabels { get; set; } = [];
     [ConfigOption("Logging:EventUserAliasKey", Mode = ConfigMode.Cold, Sensitive = true)]
     public string EventUserAliasKey { get; set; } = "";
+    /// <summary>Enables app-scoped aliases of verified delegated user subjects.</summary>
+    [ConfigOption("Logging:EventUserAliasDelegated", Mode = ConfigMode.Cold)]
+    public bool EventUserAliasDelegated { get; set; }
+    /// <summary>Verified application IDs allowed to assert an end-user pseudonym for reporting.</summary>
+    [ConfigOption("Logging:EventEndUserAppIds", Mode = ConfigMode.Cold)]
+    public List<string> EventEndUserAppIds { get; set; } = [];
+    /// <summary>Approved caller application ID/feature pairs for reporting.</summary>
+    [ConfigOption("Logging:EventFeatureLabels", Mode = ConfigMode.Cold)]
+    public List<string> EventFeatureLabels { get; set; } = [];
+    /// <summary>Exact comma-separated response spelling=canonical model pairs.</summary>
+    [ConfigOption("Logging:EventResponseModelMap", Mode = ConfigMode.Cold)]
+    public string EventResponseModelMap { get; set; } = "";
     [ConfigOption("Logging:LocalEventDebug", Mode = ConfigMode.Cold)]
     public bool LocalEventDebug { get; set; }
     /// <summary>Exports per-host backend health rows identified only by the operator-configured host key or an ordinal.</summary>
@@ -184,6 +196,9 @@ public class ProxyConfig
     /// </summary>
     [ConfigOption("Logging:ObservePassThroughUsage", Mode = ConfigMode.Cold)]
     public bool ObservePassThroughUsage { get; set; } = false;
+    /// <summary>Reports a mapped response model only for observed requests without a model field.</summary>
+    [ConfigOption("Logging:ObservePassThroughModel", Mode = ConfigMode.Cold)]
+    public bool ObservePassThroughModel { get; set; }
     [ConfigOption("Tokenomics:Options")]
     public string TokenomicsOptions { get; set; } = new TokenomicsSettings().ToString();
     [ConfigOption("Tokenomics:MetricsServer")]
@@ -439,6 +454,8 @@ public class ProxyConfig
         // Clone collection properties so mutations don't leak between instances.
         clone.AcceptableStatusCodes = (int[])AcceptableStatusCodes.Clone();
         clone.EventModelLabels = new List<string>(EventModelLabels);
+        clone.EventEndUserAppIds = new List<string>(EventEndUserAppIds);
+        clone.EventFeatureLabels = new List<string>(EventFeatureLabels);
         clone.DebugCallerAppIds = new List<string>(DebugCallerAppIds);
         clone.DependancyHeaders = new List<string>(DependancyHeaders);
         clone.DisallowedHeaders = new List<string>(DisallowedHeaders);
@@ -481,7 +498,13 @@ public class ProxyConfig
         var currentValue = prop.GetValue(this);
         var type = prop.PropertyType;
 
-        var rawIncoming = incomingSettings.GetValueOrDefault(configKey)?.Trim();
+        var incoming = incomingSettings.GetValueOrDefault(configKey);
+        var rawIncoming = incoming?.Trim();
+        // The response spelling map is ordinal; never turn a malformed entry into a match by trimming it.
+        if (propertyName == nameof(EventResponseModelMap) && incoming != null && rawIncoming != ConfigMetadata.DefaultPlaceholder) {
+            EventResponseModelMap = incoming;
+            return;
+        }
         bool hasIncomingValue = !string.IsNullOrEmpty(rawIncoming) && rawIncoming != ConfigMetadata.DefaultPlaceholder;
         if (!hasIncomingValue)
             return;

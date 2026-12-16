@@ -13,6 +13,10 @@ namespace SimpleL7Proxy.Events;
 internal sealed class EventExportPolicy {
     private static readonly CultureInfo Culture = CultureInfo.InvariantCulture;
     private readonly FrozenSet<string> _models;
+    private readonly FrozenDictionary<string, string> _responseModels;
+    private readonly FrozenSet<Guid> _endUserApps;
+    private readonly FrozenSet<(Guid App, string Feature)> _features;
+    private readonly bool _aliasDelegated;
     private readonly byte[]? _aliasKey;
     private readonly string _midPrefix;
     private readonly bool _backendHostLabels;
@@ -23,11 +27,62 @@ internal sealed class EventExportPolicy {
         _models = options?.EventModelLabels.ToFrozenSet(StringComparer.Ordinal) ?? FrozenSet<string>.Empty;
         if (_models.Any(label => !IsLabel(label)))
             throw new FormatException("EventModelLabels requires 1-64 character ASCII model labels.");
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (!string.IsNullOrEmpty(options?.EventResponseModelMap)) {
+            foreach (var entry in options.EventResponseModelMap.Split(',')) {
+                var pair = entry.Split('=', 2);
+                if (pair.Length != 2 || !IsLabel(pair[0]) || !_models.Contains(pair[1]) || !map.TryAdd(pair[0], pair[1]))
+                    throw new FormatException("EventResponseModelMap requires unique spelling=label pairs targeting EventModelLabels.");
+            }
+            if (map.Values.Any(label => map.TryGetValue(label, out var target) && target != label))
+                throw new FormatException("EventResponseModelMap cannot chain model mappings.");
+        }
+        _responseModels = options is { ObservePassThroughModel: true, ObservePassThroughUsage: true,
+            ObserveRequestMetadata: true, TokenomicsEnable: false }
+            ? map.ToFrozenDictionary(StringComparer.Ordinal) : FrozenDictionary<string, string>.Empty;
+
+        _aliasDelegated = options?.EventUserAliasDelegated ?? false;
+        _endUserApps = (options?.EventEndUserAppIds ?? []).Select(ParseAppId).ToFrozenSet();
+        _features = (options?.EventFeatureLabels ?? []).Select(entry => {
+            var pair = entry.Split('/', 2);
+            if (pair.Length != 2 || !IsFeature(pair[1]))
+                throw new FormatException("EventFeatureLabels requires application GUID/feature pairs with lowercase ASCII labels up to 48 characters.");
+            return (ParseAppId(pair[0]), pair[1]);
+        }).ToFrozenSet();
         if (!string.IsNullOrEmpty(options?.EventUserAliasKey)) {
             _aliasKey = Convert.FromBase64String(options.EventUserAliasKey);
             if (_aliasKey.Length != 32)
                 throw new FormatException("EventUserAliasKey requires a Base64-encoded 32-byte random key.");
         }
+        if ((_aliasDelegated || _endUserApps.Count != 0) && _aliasKey is null)
+            throw new FormatException("User alias export requires EventUserAliasKey.");
+    }
+
+    private static Guid ParseAppId(string value) =>
+        Guid.TryParseExact(value, "D", out var app) && app != Guid.Empty && value.Equals(app.ToString("D"), StringComparison.OrdinalIgnoreCase)
+            ? app : throw new FormatException("Event attribution requires a nonempty dashed application GUID.");
+
+    private static bool IsFeature(string? value) => value is { Length: <= 48 } && IsLabel(value) && !value.Any(char.IsAsciiLetterUpper);
+
+    // Capture once after header stripping, before profile rules. Only the digest and reviewed feature travel with events.
+    internal void ApplyAttribution(RequestData request) {
+        var data = request.EventData;
+        data.ExportAttribution = default;
+        if (request.ValidatedCallerAppId is not { } app || app == Guid.Empty || data.ExportCaller != app) return;
+
+        string? input = null;
+        if (_aliasDelegated && !request.IsAppOnly && data.ExportSubject is { } subject && subject != Guid.Empty) {
+            input = $"s7p-user-v1:{app:N}:{subject:N}";
+        } else if (request.IsAppOnly && _endUserApps.Contains(app)) {
+            var value = request.Headers["x-gw-end-user"]?.Trim();
+            if (value is { Length: >= 22 and <= 128 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_') &&
+                !Guid.TryParseExact(value, "N", out _) && !Guid.TryParseExact(value, "D", out _))
+                input = $"s7p-end-user-v1:{app:N}:{value}";
+        }
+        var alias = input is null ? null : Convert.ToHexStringLower(HMACSHA256.HashData(_aliasKey!, Encoding.ASCII.GetBytes(input)));
+        var feature = _features.Count == 0 ? null : request.Headers["x-gw-feature"]?.Trim();
+        if (feature != null && (!IsFeature(feature) || !_features.Contains((app, feature)))) feature = null;
+        data.ExportAttribution = (app, request.IsAppOnly, alias, feature);
     }
 
     internal ProxyEvent Project(ProxyEvent source) {
@@ -50,9 +105,12 @@ internal sealed class EventExportPolicy {
         if (IsLabel(source.ExportBackendKey)) result["BackendKey"] = source.ExportBackendKey!;
         if (source.ExportCaller is { } app && app != Guid.Empty) {
             result["ValidatedCallerAppId"] = app.ToString("D");
-            if (_aliasKey != null && source.ExportSubject is { } subject && subject != Guid.Empty) {
-                var input = Encoding.ASCII.GetBytes($"s7p-user-v1:{app:N}:{subject:N}");
-                result["UserAlias"] = Convert.ToHexStringLower(HMACSHA256.HashData(_aliasKey, input));
+            var attribution = source.ExportAttribution;
+            if (attribution.App == app) {
+                if (attribution.UserAlias is { } alias && (attribution.AppOnly ? _endUserApps.Contains(app) : _aliasDelegated))
+                    result["UserAlias"] = alias;
+                if (attribution.Feature is { } feature && _features.Contains((app, feature)))
+                    result["CallerFeature"] = feature;
             }
         }
 
@@ -130,6 +188,12 @@ internal sealed class EventExportPolicy {
         }
         if (result.Type == EventType.Tokenomics && result.GetValueOrDefault("RecordKind") == "RequestOutcome" && result.Status != 0)
             result["StatusCode"] = result["Status"];
+        if (source.ExportResponseModel is { } spelling && source.Exception == null && !source.ContainsKey("Error") &&
+            (int)result.Status is >= 200 and <= 299 &&
+            (result.Type == EventType.ProxyRequest || result.Type == EventType.Tokenomics && result.GetValueOrDefault("RecordKind") == "RequestOutcome") &&
+            !source.ContainsKey("Model") && !source.ContainsKey("RequestedModel") && !source.ContainsKey("EffectiveModel") &&
+            !source.ContainsKey("ModelBefore") && !source.ContainsKey("ModelAfter") && _responseModels.TryGetValue(spelling, out var canonical))
+            result["ResponseModel"] = canonical;
     }
 
     private void ProjectAdmission(ProxyEvent source, ProxyEvent result, string kind, string? version) {

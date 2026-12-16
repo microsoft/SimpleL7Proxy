@@ -64,6 +64,8 @@ namespace SimpleL7Proxy.Events
     private static bool _localEventDebug;
     internal Guid? ExportCaller { get; set; }
     internal Guid? ExportSubject { get; set; }
+    internal (Guid App, bool AppOnly, string? UserAlias, string? Feature) ExportAttribution { get; set; }
+    internal string? ExportResponseModel { get; set; }
     internal string? ExportRoute { get; set; }
     internal string? ExportBackendKey { get; set; }
     // Only dedicated admission events get this provenance, never request dictionaries or pooled copies.
@@ -132,6 +134,8 @@ namespace SimpleL7Proxy.Events
       Clear();
       ExportCaller = null;
       ExportSubject = null;
+      ExportAttribution = default;
+      ExportResponseModel = null;
       ExportRoute = null;
       ExportBackendKey = null;
       Type = EventType.Console;
@@ -150,7 +154,7 @@ namespace SimpleL7Proxy.Events
       if (other == null) throw new ArgumentNullException(nameof(other));
       Type = other.Type;
       ExportCaller = other.ExportCaller;
-      ExportSubject = other.ExportSubject;
+      ExportAttribution = other.ExportAttribution;
       ExportRoute = other.ExportRoute;
       Status = other.Status;
       Uri = other.Uri;

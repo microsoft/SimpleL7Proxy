@@ -379,13 +379,17 @@ public sealed class AdmissionTests : IRegressionTestMetadata
         async Task<long> Run(bool observe)
         {
             var (controller, ledger, _) = Create(mode, Policy(Scope(CallerA, "gpt-4o", limits: "\"hourlyTokens\": 100000")));
-            var options = new ProxyConfig { TokenomicsEnable = false, ObserveRequestMetadata = true, ObservePassThroughUsage = observe };
+            var options = new ProxyConfig {
+                TokenomicsEnable = false, ObserveRequestMetadata = true, ObservePassThroughUsage = observe,
+                ObservePassThroughModel = observe, EventResponseModelMap = "wire=estimate", EventModelLabels = ["estimate"]
+            };
             using var rd = Request(CallerA, Body("gpt-4o", 100));
             rd.EffectiveModel = "gpt-4o";
             rd.OutputStream = new MemoryStream();
             await controller.AdmitAsync(rd);
             await controller.BeforeDispatchAsync(rd);
             controller.EndAttempt(rd, 200, true);
+            rd.ObserveMetadata(options, """{"input":"fixture"}"""u8.ToArray());
             if (processorUsage)
             {
                 rd.EventData["usage.input_tokens"] = "12";
@@ -397,12 +401,15 @@ public sealed class AdmissionTests : IRegressionTestMetadata
             using var response = new ProxyData {
                 StreamingProcessorName = StreamProcessorFactory.DEFAULT_PROCESSOR,
                 BodyResponseMessage = new HttpResponseMessage(HttpStatusCode.OK) {
-                    Content = new StringContent("""{"usage":{"input_tokens":11,"output_tokens":4}}""", Encoding.UTF8, "application/json")
+                    Content = new StringContent("""{"model":"wire","usage":{"input_tokens":11,"output_tokens":4}}""", Encoding.UTF8, "application/json")
                 }
             };
             await worker.WriteClientResponseAsync(rd, response);
             Assert.AreEqual(observe ? 11 : processorUsage ? 12 : 0, response.UsageStats!.InputTokens);
             Assert.AreEqual(observe || processorUsage ? "true" : "false", rd.EventData["Usage.Available"]);
+            Assert.AreEqual(observe ? "wire" : null, rd.EventData.ExportResponseModel);
+            Assert.AreEqual("gpt-4o", rd.EffectiveModel);
+            Assert.IsFalse(rd.EventData.ContainsKey("ResponseModel"));
             await controller.CompleteAsync(rd);
             return Usage(ledger, CallerA, "gpt-4o").Tokens;
         }

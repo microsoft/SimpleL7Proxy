@@ -3,13 +3,20 @@
 SimpleL7Proxy exports structured operational metadata without forwarding arbitrary request or response text to its event sinks.
 
 - **Every `ProxyEvent` export uses the same producer-side field allowlist**, including Application Insights, Event Hubs, file and custom event loggers.
-- Only validated bearer claims identify a caller. User attribution is absent unless the operator configures a pseudonymization key.
-- A fresh event is evidence of activity, not proof that usage was measured, priced or enforced.
+- Only a validated bearer identifies the caller app. User aliases and reviewed feature labels are opt-in reporting fields.
+- `ResponseModel` marks an estimate, not a request model. A fresh event does not prove that usage was measured, priced or enforced.
 
 | Environment option | App Configuration (cold; restart required) | Default | Meaning |
 |---|---|---|---|
 | `EventModelLabels` | `Cold:Logging:EventModelLabels` | empty | Exact, comma-separated model labels approved for export; use only non-sensitive ASCII letters, digits, dot, underscore and hyphen, 1–64 characters, starting with a letter or digit. |
-| `EventUserAliasKey` | `Cold:Logging:EventUserAliasKey` | empty | Secret: Base64 of 32 random bytes. Enables HMAC-SHA256 aliases scoped to the validated caller application and signed `oid`. Rotating it changes the aliases. |
+| `EventUserAliasKey` | `Cold:Logging:EventUserAliasKey` | empty | Secret: Base64 of 32 random bytes. Required for either alias source. The key alone emits nothing. |
+| `EventUserAliasDelegated` | `Cold:Logging:EventUserAliasDelegated` | `false` | Alias the verified delegated caller's signed `oid`. |
+| `EventEndUserAppIds` | `Cold:Logging:EventEndUserAppIds` | empty | Comma-separated, nonempty dashed application GUIDs allowed to assert an app-only `x-gw-end-user` pseudonym. |
+| `EventFeatureLabels` | `Cold:Logging:EventFeatureLabels` | empty | Comma-separated, reviewed `app-guid/feature` pairs. Feature grammar: `^[a-z0-9][a-z0-9._-]{0,47}$`. |
+| `ObserveRequestMetadata` | `Cold:Logging:ObserveRequestMetadata` | `false` | Observe request metadata when `TokenomicsEnable=false`. |
+| `ObservePassThroughUsage` | `Cold:Logging:ObservePassThroughUsage` | `false` | Also observe usage in successful, unencoded JSON or SSE copied by the default pass-through processor. |
+| `ObservePassThroughModel` | `Cold:Logging:ObservePassThroughModel` | `false` | During pass-through usage observation, allow a mapped response model if the request object has no `model` key. |
+| `EventResponseModelMap` | `Cold:Logging:EventResponseModelMap` | empty | Comma-separated, exact `spelling=canonical` pairs. Both sides use `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`; targets must be in `EventModelLabels`. |
 | `LocalEventDebug` | `Cold:Logging:LocalEventDebug` | `false` | Displays raw event details only in a non-redirected Development terminal (`DOTNET_ENVIRONMENT=Development`); does not change any exporter. |
 | `EventBackendHostLabels` | `Cold:Logging:EventBackendHostLabels` | `false` | Exports per-host backend health rows labelled by the operator's host key; see [Monitor backend health](#monitor-backend-health-without-endpoints). |
 
@@ -34,6 +41,8 @@ Every proxied request produces a `ProxyEvent` — a key/value dictionary contain
 ### How It Works
 
 ```
+Verified app + reviewed attribution + request method + final observation
+    ↓
 ProxyEvent.SendEvent() → allowlisted metadata
     ├── Application Insights request/dependency/exception/event
     └── CompositeEventClient.SendData(projected JSON)
@@ -43,7 +52,7 @@ ProxyEvent.SendEvent() → allowlisted metadata
 ```
 
 1. `ProxyEvent` collects per-request data (status, duration, tokens, headers, etc.).
-2. The producer selects typed fields and the compiled version. Arbitrary dictionary and common-header fields do not cross this boundary.
+2. The producer selects typed fields and the compiled version. Arbitrary dictionary and common-header fields do not cross this boundary. Engine policy decisions and request outcomes use the actual HTTP method, just like observe mode.
 3. The event is serialized and passed to `CompositeEventClient.SendData()`.
 4. `CompositeEventClient` iterates a `FrozenDictionary` snapshot of registered backends — zero-lock, zero-allocation on the hot path.
 5. Each backend buffers events in a `ConcurrentQueue` and flushes them asynchronously on a background loop.
@@ -249,6 +258,49 @@ requests
     Model = customDimensions["Model"]
 | summarize avg(TotalTokens) by bin(timestamp, 1h)
 ```
+
+## Attribute calls without changing policy
+
+**Group `UserAlias` and `CallerFeature` by the same record's `ValidatedCallerAppId`.** The proxy reads the two assertion headers after header removal and before profile enrichment. Neither field changes `UserID`, priority, workload, quotas, grants, routing or settlement.
+
+```text
+EventUserAliasDelegated=true
+EventEndUserAppIds=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+EventFeatureLabels=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/reports.v1
+```
+
+Supply `EventUserAliasKey` separately by secret reference. `UserAlias` is a 64-character lowercase hex HMAC-SHA256 over ASCII input. GUIDs in the HMAC use 32 lowercase hex digits without hyphens.
+
+- Delegated: a valid, nonempty `scp` and a signed, nonempty `oid` select `s7p-user-v1:{app}:{oid}`. The header is never a fallback.
+- App-only: no `scp` and a listed app select `s7p-end-user-v1:{app}:{pseudonym}`. Trim `x-gw-end-user` and require `^[A-Za-z0-9_-]{22,128}$`, excluding dashed and 32-hex GUIDs. Even a 64-hex input is hashed again.
+- If present, `idtyp` must agree (`user` or `app`, respectively). Malformed or conflicting claims suppress the alias. Raw identifiers and `x-gw-session` are not exported or assigned to Application Insights user/session fields.
+- `CallerFeature` is the bare, trimmed `x-gw-feature` only for an exact reviewed pair. An invalid or unlisted assertion omits that field, not the call.
+
+> [!WARNING]
+> **Upgrading from key-only configuration:** select the intended alias source explicitly. A missing or invalid required key prevents startup. Rotating the key renumbers every alias.
+
+## Interpret response-derived model estimates
+
+**Keep estimates separate from request-model coverage and priced spend.** With Tokenomics off and both observation prerequisites enabled, configure these settings together:
+
+```text
+EventModelLabels=example-model
+ObservePassThroughModel=true
+EventResponseModelMap=example-v2=example-model,example-model=example-model
+```
+
+Only a complete JSON request object without a top-level `model` qualifies. An unlisted, empty, non-string or duplicate model blocks fallback. So do ambiguous top-level names, more than 128 keys or a name longer than 128 encoded bytes. Nested content never supplies a model.
+
+The observer waits for the copy to finish. It reads JSON root `model`, Chat final usage `model` before `[DONE]`, Responses `response.completed`'s `response.model`, or Messages `message_start`'s `message.model` confirmed by final `message_delta` usage. A conflict, failed envelope or truncated copy suppresses the estimate.
+
+| Worked example | Result |
+|---|---|
+| 1. A POST contains `{"input":[]}`; the response names `example-v2` with 11 input and 4 output tokens. | The proxy observes 11 and 4 independently of model mapping. |
+| 2. The response completes successfully and the spelling matches the map above. | `S7P-ProxyRequest` and the observe-mode `S7P-Tokenomics` `RequestOutcome` carry `ResponseModel=example-model`, not `Model`, `EffectiveModel` or `Cost`. |
+| 3. A second call returns `Example-v2` instead. | Counts remain available, but the case mismatch leaves the estimate unknown, not $0. |
+
+> [!TIP]
+> **No estimate?** Check the processor, observation switches and exact mapping. Empty maps and unmapped spellings emit nothing. Use explicit self-pairs; no implicit match, wildcard, case folding or chaining. Malformed entries, duplicate sources and unlisted targets prevent startup.
 
 ## Interpret a request or retry
 

@@ -6,6 +6,33 @@ namespace SimpleL7Proxy.Test;
 
 public sealed partial class PolicyScenarioIntegrationTests {
     [TestMethod]
+    [TestCategory("Integration")]
+    [Timeout(120_000)]
+    public async Task EngineSummary_UsesRequestMethodForDecisionAndOutcome() {
+        await RunAdmissionScenarioAsync("engine-method", new Dictionary<string, string> {
+            ["AdmissionMode"] = "off",
+            ["TokenomicsEnable"] = "true",
+            ["TokenomicsMetricsServer"] = "http://127.0.0.1:{BACKEND_A_PORT}",
+            ["TokenomicsOptions"] = "DefaultAction=Bypass",
+            ["LogToEvents"] = "backend,proxy,tokenomics,exception",
+            ["Path_engine"] = "prefix=/engine;hosts=Host_retry_after;stripprefix=true",
+            ["Path_bound"] = "prefix=/unused-bound;hosts=Host_retry_after;callers=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        }, async (proxyPort, _, eventLogPath, timeout) => {
+            using var client = new HttpClient { Timeout = timeout };
+            using var body = new StringContent("""{"model":"gpt-4o","messages":[]}""", Encoding.UTF8, "application/json");
+            using var response = await client.PostAsync($"http://127.0.0.1:{proxyPort}/engine/echo/resource", body);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            var log = await WaitForCircuitBreakerLogAsync(eventLogPath, "RequestOutcome", timeout);
+            var summaries = log.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                .Select(line => JsonDocument.Parse(line).RootElement.Clone())
+                .Where(item => GetProperty(item, "Type") == "S7P-Tokenomics").ToArray();
+            foreach (var kind in new[] { "PolicyDecision", "RequestOutcome" }) {
+                Assert.AreEqual("POST", GetProperty(summaries.Single(item => GetProperty(item, "RecordKind") == kind), "Method"), kind);
+            }
+        });
+    }
+
+    [TestMethod]
     [DataRow(false, false)]
     [DataRow(true, false)]
     [DataRow(true, true)]

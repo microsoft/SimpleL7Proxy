@@ -221,6 +221,26 @@ public sealed class ModelRemapTests : IRegressionTestMetadata
     }
 
     [TestMethod]
+    [DataRow("""{"model":"first","input":"two words"} {}""", null, 0)]
+    [DataRow("{\"model\":\"first\",\"input\":\"two words\",\"stream\":true} \r\n", "first", 3)]
+    [DataRow("""{"messages":[{"model":"nested","content":"not counted"}],"input":"two words"}""", null, 2)]
+    [DataRow("""[{"model":"nested"}]""", null, 0)]
+    [DataRow("", null, 0)]
+    [DataRow("""{"model":"first","input":[1,}""", null, 0)]
+    [DataRow("""{"model":"first","model":"second"}""", "second", 2)]
+    [RegressionTestCase("model-detection", "Public parser preserves request detection", "Response model observation must not change model selection, word counts or rewrite metadata for existing callers.")]
+    public void ParseModel_PublicOverload_PreservesDetectionAndWordCount(string json, string? expectedModel, int expectedWords) {
+        ReadOnlyMemory<byte> body = System.Text.Encoding.UTF8.GetBytes(json);
+        var parsed = RequestTransformer.ParseModel(body);
+
+        Assert.AreEqual(expectedModel, parsed.SourceModel);
+        Assert.AreEqual(expectedWords, parsed.WordCount);
+        Assert.AreEqual(body, parsed.OriginalBodyBytes);
+        Assert.IsNull(parsed.ModelValueOffset);
+        Assert.AreEqual(0, parsed.TopLevelFields.Count);
+    }
+
+    [TestMethod]
     [DataRow("{\"model\":\"gpt-4o\",\"prompt\":\"hello world\"")]
     [DataRow("{\"model\":\"gpt-4o\"} trailing")]
     public void ParseModel_InvalidJson_DiscardsPartialDetection(string json)
