@@ -226,7 +226,7 @@ curl -I -H "Authorization: Bearer <signed-jwt>" http://localhost:5259/
 | Google sign-in succeeds | `User authenticated: <email> via Google.` |
 | Bearer token accepted | `User authenticated: <subject> via OAuth2.` |
 | Signed in, but not on an allowlist | Redirect to `/access-denied` |
-| Unauthenticated warning banner | Appears only when `Enabled=false` |
+| Unauthenticated warning banner | Appears only when `Enabled=false`. Dismissing it hides it in that browser, across tabs, restarts and in-app navigation, until the browser's local storage for the site is cleared |
 
 ## Troubleshoot
 
