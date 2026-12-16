@@ -66,7 +66,16 @@ internal static class StartupAppConfig
             var hasEventHubDefaults = StartupEventHub.HasEventHubDefaults(eventHubOptions, eventHubDefaults);
             checkpointHelper($"event hub defaults present={hasEventHubDefaults}", "event hub defaults read");
 
-            if (!labelExists || labelSettingCount == 0)
+            if ((!labelExists || labelSettingCount == 0)
+                && appConfiguration.IsReadOnly(appConfiguration.DefaultEndpoint))
+            {
+                logger.LogWarning(
+                    "Configuration label {Label} is missing or empty, but App Configuration is read-only; not creating it. {Reason}",
+                    labelDisplay,
+                    appConfiguration.ReadOnlyReason(appConfiguration.DefaultEndpoint));
+                checkpointHelper("label create skipped: read-only", "read-only");
+            }
+            else if (!labelExists || labelSettingCount == 0)
             {
                 phase = "creating configured label";
                 checkpointHelper("label create path chosen", phase);

@@ -7,6 +7,7 @@ using System.Text.Json;
 using CompanionApp.Components.Shared;
 using CompanionApp.Components.Shared.EventHub;
 using CompanionApp.Tokenomics;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -72,7 +73,8 @@ public sealed class TokenomicsReplayTests {
         Assert.AreEqual(app, snapshot.Applications.Single().Name);
         Assert.AreEqual(4, snapshot.Applications.Single().Requests);
         Assert.AreEqual("120 (partial)", snapshot.Applications.Single().Tokens);
-        Assert.AreEqual("Unavailable", snapshot.Applications.Single().Spend);
+        Assert.AreEqual("4 calls / 120 tokens unpriced", snapshot.Applications.Single().Spend,
+            "Sample prices exist but cover none of these models, so every call is reported as unpriced.");
         Assert.IsTrue(snapshot.UnknownUsageBuckets.Count > 0);
         Assert.IsTrue(snapshot.SpendLine.IsEmpty);
         Assert.AreEqual("conic-gradient(#9ba9c1 0% 100%)", snapshot.ModelGradient);
@@ -83,7 +85,7 @@ public sealed class TokenomicsReplayTests {
                 ["known"] = new() { Input = 1m, CachedInput = 0.1m, Output = 2m },
                 ["zero"] = new() { Input = 1m, CachedInput = 0.1m, Output = 2m }
             }, null])!;
-        Assert.AreEqual("$117.50 (partial)", priced.Applications.Single().Spend);
+        Assert.AreEqual("$117.50 priced · 2 calls unpriced", priced.Applications.Single().Spend);
         Assert.IsTrue(priced.SpendLine.IsEmpty, "Do not draw measured spend through a partially observed bucket.");
         Assert.IsFalse(priced.ConnectSpendPoints);
 
@@ -102,7 +104,7 @@ public sealed class TokenomicsReplayTests {
         }));
 #pragma warning restore BL0006
         StringAssert.Contains(rendered, "Applications");
-        StringAssert.Contains(rendered, "$117.50 (partial)");
+        StringAssert.Contains(rendered, "$117.50 priced · 2 calls unpriced");
         Assert.IsFalse(rendered[..rendered.IndexOf("Applications", StringComparison.Ordinal)].Contains(app));
     }
 
@@ -1141,6 +1143,215 @@ public sealed class TokenomicsReplayTests {
         Assert.IsFalse(store.GetSnapshot().Users.IsEmpty);
     }
 
+    [TestMethod]
+    public async Task ModelLabels_UseOneResolverAndNameModelLessOutcomesByRoute() {
+        const string noModel = "(no model) · Path_contoso";
+        var (store, replay) = await ReplayAsync([
+            Edited(Event("no-model", "RequestOutcome"), fields => {
+                fields.Remove("RequestedModel");
+                fields.Remove("EffectiveModel");
+                fields["MatchedRoute"] = "Path_contoso";
+            }),
+            Edited(Event("model-field", "RequestOutcome", model: "requested-b"), fields => fields["Model"] = "model-b"),
+            Edited(Event("decision", "PolicyDecision", action: "Reject", model: "requested-c"), fields => {
+                fields["ModelBefore"] = "before-c";
+                fields["ModelAfter"] = "after-c";
+            })
+        ]);
+        using (store)
+        using (replay) {
+            var snapshot = store.GetSnapshot();
+            Assert.AreEqual("120", snapshot.Models.Single(model => model.Name == noModel).Tokens);
+            Assert.AreEqual("120", snapshot.Models.Single(model => model.Name == "model-b").Tokens, "Model wins over RequestedModel.");
+            Assert.AreEqual("0", snapshot.Models.Single(model => model.Name == "requested-b").Tokens);
+            Assert.IsFalse(snapshot.Models.Any(model => model.Name == "(unknown)"));
+            Assert.IsTrue(snapshot.ModelFilters.Contains(noModel));
+            Assert.AreEqual("after-c", snapshot.AtRiskRequests.Single().Model, "Decisions resolve ModelAfter first.");
+            var filtered = store.GetSnapshot(TokenomicsPeriod.Monthly, modelFilter: noModel);
+            Assert.AreEqual("no-model", filtered.RoutingEvents.Select(fields => fields["MID"]).Distinct().Single());
+        }
+        Assert.AreEqual("(no model)", TokenomicsModelResolver.Label(new Dictionary<string, string>()));
+        Assert.AreEqual("after", TokenomicsModelResolver.Label(new Dictionary<string, string> {
+            ["RecordKind"] = "PolicyDecision", ["ModelBefore"] = "before", ["ModelAfter"] = "after", ["EffectiveModel"] = "effective"
+        }));
+        Assert.AreEqual("effective", TokenomicsModelResolver.Label(new Dictionary<string, string> {
+            ["RecordKind"] = "RequestOutcome", ["EffectiveModel"] = "effective", ["Model"] = "model", ["RequestedModel"] = "requested"
+        }));
+    }
+
+    [TestMethod]
+    public async Task Workloads_FallBackToNamedAppThenRouteWhenWorkloadAndTenantAreAbsent() {
+        var named = Guid.NewGuid().ToString("D");
+        var unnamed = Guid.NewGuid().ToString("D");
+        var names = new ApplicationNames([new(named.ToUpperInvariant(), " Contoso Portal ")]);
+        string Untenanted(string mid, Action<Dictionary<string, string>> edit) =>
+            Edited(Event(mid, "RequestOutcome"), fields => { fields.Remove("Tenant"); fields.Remove("UserId"); edit(fields); });
+        var (store, replay) = await ReplayAsync([
+            Untenanted("named-app", fields => { fields["ValidatedCallerAppId"] = named; fields["MatchedRoute"] = "Path_contoso"; }),
+            Untenanted("unnamed-app", fields => fields["ValidatedCallerAppId"] = unnamed),
+            Untenanted("route-only", fields => fields["MatchedRoute"] = "Path_fabrikam"),
+            Event("tenant-call", "RequestOutcome")
+        ], names);
+        using (store)
+        using (replay) {
+            var snapshot = store.GetSnapshot();
+            CollectionAssert.AreEquivalent(new[] { "All workloads", "Contoso Portal", unnamed, "Path_fabrikam", "tenant" }, snapshot.Tenants.ToArray());
+            CollectionAssert.AreEquivalent(new[] { "Contoso Portal", unnamed }, snapshot.Applications.Select(app => app.Name).ToArray(),
+                "Applications list validated apps only, by configured name or ID.");
+            CollectionAssert.AreEquivalent(new[] { "Contoso Portal", unnamed, "Path_fabrikam", "tenant" }, snapshot.TenantSpend.Select(tenant => tenant.Name).ToArray());
+            var filtered = store.GetSnapshot(TokenomicsPeriod.Monthly, tenantFilter: "Contoso Portal");
+            Assert.AreEqual("named-app", filtered.RoutingEvents.Select(fields => fields["MID"]).Distinct().Single());
+        }
+    }
+
+    [TestMethod]
+    public void ApplicationNames_ReadGuidKeysAndIgnoreUnusableEntries() {
+        var app = Guid.NewGuid();
+        var configuration = new Microsoft.Extensions.Configuration.ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> {
+            [$"{ApplicationNames.SectionName}:{app:D}"] = "Contoso Portal",
+            [$"{ApplicationNames.SectionName}:not-a-guid"] = "Ignored",
+            [$"{ApplicationNames.SectionName}:{Guid.NewGuid():D}"] = " ",
+            [$"{ApplicationNames.SectionName}:{Guid.Empty:D}"] = "Ignored"
+        }).Build();
+        var names = ApplicationNames.FromConfiguration(configuration);
+        Assert.AreEqual(1, names.Count);
+        Assert.AreEqual("Contoso Portal", names.Label(app.ToString("N").ToUpperInvariant()));
+        var other = Guid.NewGuid();
+        Assert.AreEqual(other.ToString("D"), names.Label(other.ToString("N")), "Unnamed IDs fall back to the normalized ID.");
+        Assert.IsNull(names.Label("not-a-guid"));
+        Assert.IsNull(names.Label(Guid.Empty.ToString()));
+        Assert.IsNull(names.Label(null));
+    }
+
+    [TestMethod]
+    public async Task Spend_ReportsPricedAndUnpricedPartsSeparately() {
+        const string noModel = "(no model) · Path_contoso";
+        var (store, replay) = await ReplayAsync([
+            Event("priced", "RequestOutcome", model: "priced-model"),
+            Edited(Event("unpriced", "RequestOutcome", input: "13868", cached: "0", output: "18"), fields => {
+                fields.Remove("RequestedModel");
+                fields.Remove("EffectiveModel");
+                fields["MatchedRoute"] = "Path_contoso";
+            })
+        ]);
+        using (store)
+        using (replay) {
+            var snapshot = (TokenomicsDashboardSnapshot)typeof(TokenomicsEventReplay)
+                .GetMethod("CreateSnapshot", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(replay, [null, null, new Dictionary<string, ModelTokenPricing> {
+                    ["priced-model"] = new() { Input = 0.01m, CachedInput = 0.01m, Output = 0.01m }
+                }, null])!;
+            const string total = "$1.20 priced · 1 call / 13.9K tokens unpriced";
+            Assert.AreEqual(total, snapshot.Metrics.Single(metric => metric.Name.EndsWith("Spend (USD)", StringComparison.Ordinal)).Value);
+            Assert.AreEqual(total, snapshot.TenantSpend.Single().Amount);
+            Assert.AreEqual("$1.20", snapshot.ModelSpend["priced-model"]);
+            Assert.AreEqual("1 call / 13.9K tokens unpriced", snapshot.ModelSpend[noModel]);
+            StringAssert.Contains(snapshot.SpendNote, "excludes the cache-write premium");
+
+            var kpis = RenderWidget<CompanionApp.Components.Widgets.Tokenomics.TokenomicsKpiCardsWidget>(snapshot);
+            StringAssert.Contains(kpis, "<p class=\"kpi-value\"[$1.20 priced]");
+            StringAssert.Contains(kpis, "<p class=\"kpi-detail\"[1 call / 13.9K tokens unpriced]");
+            StringAssert.Contains(kpis, "[Spend is an estimate from the current label's model prices; it excludes the cache-write premium.]");
+            StringAssert.Contains(RenderWidget<CompanionApp.Components.Widgets.Tokenomics.TokenomicsModelBreakdownWidget>(snapshot),
+                "<span class=\"model-spend\"[1 call / 13.9K tokens unpriced]");
+        }
+        Assert.AreEqual(("$1.20", (string?)null), TokenomicsDashboardSnapshot.SplitLabel("$1.20"));
+    }
+
+    [TestMethod]
+    public async Task RollingPeriods_CoverTrailingBucketsAndCalendarPeriodsStayUnchanged() {
+        var (store, replay) = await ReplayAsync([
+            Event("latest", "RequestOutcome", timestamp: "2026-01-08T10:30:00Z"),
+            Event("day-edge-in", "RequestOutcome", timestamp: "2026-01-07T11:15:00Z"),
+            Event("day-edge-out", "RequestOutcome", timestamp: "2026-01-07T10:45:00Z"),
+            Event("week-edge-in", "RequestOutcome", timestamp: "2026-01-02T09:00:00Z"),
+            Event("week-edge-out", "RequestOutcome", timestamp: "2026-01-01T23:00:00Z"),
+            Event("decision-latest", "PolicyDecision", timestamp: "2026-01-08T10:30:00Z"),
+            Event("decision-first-hour", "PolicyDecision", timestamp: "2026-01-07T11:15:00Z")
+        ]);
+        using (store)
+        using (replay) {
+            var day = store.GetSnapshot(TokenomicsPeriod.Last24Hours);
+            Assert.AreEqual(24, day.Trend.Length);
+            Assert.AreEqual("11", day.Trend[0].Date, "Last 24 h starts at the hour after the anchor's hour, a day earlier.");
+            Assert.AreEqual("10", day.Trend[^1].Date);
+            Assert.AreEqual("240", day.TotalTokens);
+            CollectionAssert.AreEqual(new[] { "Last 24 h" }, day.TimePeriods.ToArray());
+            Assert.AreEqual(DateTimeOffset.Parse("2026-01-08T10:30:00Z", CultureInfo.InvariantCulture), day.RangeEndUtc);
+            var limits = new TokenomicsSettings {
+                DefaultLimitsAndBudgets = new LimitsAndBudgets { HourlyTokenLimit = 1000, DailyTokenLimit = 1000, MonthlyTokenLimit = 1000 }
+            };
+            bool HasQuota(TokenomicsPeriod period) => ((TokenomicsDashboardSnapshot)typeof(TokenomicsEventReplay)
+                .GetMethod("CreateSnapshot", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(replay, [period, day.RangeEndUtc, new Dictionary<string, ModelTokenPricing>(), limits])!).HasQuotaData;
+            Assert.IsTrue(HasQuota(TokenomicsPeriod.Daily));
+            Assert.IsFalse(HasQuota(TokenomicsPeriod.Last24Hours), "Quota limits apply to calendar periods only.");
+            Assert.IsFalse(HasQuota(TokenomicsPeriod.Last7Days));
+
+            var week = store.GetSnapshot(TokenomicsPeriod.Last7Days);
+            CollectionAssert.AreEqual(new[] { "2", "3", "4", "5", "6", "7", "8" }, week.Trend.Select(point => point.Date).ToArray());
+            Assert.AreEqual("480", week.TotalTokens);
+
+            Assert.AreEqual("120", store.GetSnapshot(TokenomicsPeriod.Hourly).TotalTokens);
+            Assert.AreEqual("120", store.GetSnapshot(TokenomicsPeriod.Daily).TotalTokens);
+            Assert.AreEqual("600", store.GetSnapshot(TokenomicsPeriod.Monthly).TotalTokens);
+            Assert.AreEqual(31, store.GetSnapshot(TokenomicsPeriod.Monthly).Trend.Length);
+
+            var report = new CompanionApp.Components.Widgets.Tokenomics.PolicyDecisionsReportContent();
+            Microsoft.AspNetCore.Components.ParameterView.FromDictionary(new Dictionary<string, object?> {
+                ["Snapshot"] = day, ["Period"] = TokenomicsPeriod.Last24Hours
+            }).SetParameterProperties(report);
+            typeof(CompanionApp.Components.Widgets.Tokenomics.PolicyDecisionsReportContent)
+                .GetMethod("OnParametersSet", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(report, null);
+            var timeline = ((Array)typeof(CompanionApp.Components.Widgets.Tokenomics.PolicyDecisionsReportContent)
+                .GetField("_timeline", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(report)!)
+                .Cast<System.Runtime.CompilerServices.ITuple>().ToArray();
+            Assert.AreEqual(24, timeline.Length);
+            Assert.AreEqual("11:00", timeline[0][0]);
+            Assert.AreEqual(1, timeline[0][1]);
+            Assert.AreEqual("10:00", timeline[^1][0]);
+            Assert.AreEqual(1, timeline[^1][1]);
+        }
+    }
+
+    [TestMethod]
+    public void Periods_DefineWindowsBucketsAndLabels() {
+        var anchor = DateTimeOffset.Parse("2026-02-10T13:45:10Z", CultureInfo.InvariantCulture);
+        DateTimeOffset At(string value) => DateTimeOffset.Parse(value, CultureInfo.InvariantCulture);
+        Assert.AreEqual((At("2026-02-10T13:00:00Z"), At("2026-02-10T14:00:00Z")), TokenomicsPeriod.Hourly.Window(anchor));
+        Assert.AreEqual((At("2026-02-10T00:00:00Z"), At("2026-02-11T00:00:00Z")), TokenomicsPeriod.Daily.Window(anchor));
+        Assert.AreEqual((At("2026-02-01T00:00:00Z"), At("2026-03-01T00:00:00Z")), TokenomicsPeriod.Monthly.Window(anchor));
+        Assert.AreEqual((At("2026-02-09T14:00:00Z"), At("2026-02-10T14:00:00Z")), TokenomicsPeriod.Last24Hours.Window(anchor));
+        Assert.AreEqual((At("2026-02-04T00:00:00Z"), At("2026-02-11T00:00:00Z")), TokenomicsPeriod.Last7Days.Window(anchor));
+        CollectionAssert.AreEqual(new[] { 60, 24, 28, 24, 7 }, Enum.GetValues<TokenomicsPeriod>().Select(period => period.Buckets(anchor).Length).ToArray());
+        Assert.AreEqual(-1, TokenomicsPeriod.Last24Hours.BucketIndex(anchor, At("2026-02-09T13:59:59Z")));
+        Assert.AreEqual(0, TokenomicsPeriod.Last24Hours.BucketIndex(anchor, At("2026-02-09T14:00:00Z")));
+        Assert.AreEqual(6, TokenomicsPeriod.Last7Days.BucketIndex(anchor, anchor));
+        CollectionAssert.AreEqual(new[] { "This hour (UTC)", "Today (UTC)", "This month (UTC)", "Last 24 h", "Last 7 d" },
+            Enum.GetValues<TokenomicsPeriod>().Select(period => period.DisplayName()).ToArray());
+        Assert.AreEqual("Feb 4", TokenomicsPeriod.Last7Days.ReportLabel(At("2026-02-04T00:00:00Z")));
+        Assert.AreEqual("per hour", TokenomicsPeriod.Last24Hours.IntervalLabel());
+    }
+
+    private async Task<(TokenomicsDashboardStore Store, TokenomicsEventReplay Replay)> ReplayAsync(IEnumerable<string> records,
+        ApplicationNames? applicationNames = null) {
+        var store = new TokenomicsDashboardStore();
+        var clock = new ReplayClock();
+        var replay = new TokenomicsEventReplay(TokenomicsReplayOptions.Parse(["--run", "events", WriteFile(string.Join("\n", records))]),
+            store, NullLogger<TokenomicsEventReplay>.Instance, clock, applicationNames: applicationNames);
+        await replay.StartAsync(CancellationToken.None);
+        await WaitUntil(() => clock.HasTimer);
+        clock.AdvanceSecond();
+        await replay.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(5));
+        return (store, replay);
+    }
+
+    private static string Edited(string record, Action<Dictionary<string, string>> edit) {
+        var fields = JsonSerializer.Deserialize<Dictionary<string, string>>(record)!;
+        edit(fields);
+        return JsonSerializer.Serialize(fields);
+    }
+
     private string WriteFile(string content) {
         var file = Path.Combine(_directory, $"{Guid.NewGuid():N}.ndjson");
         File.WriteAllText(file, content);
@@ -1166,14 +1377,17 @@ public sealed class TokenomicsReplayTests {
     }
 
     /// <summary>Flattens compiled Razor frames into element, attribute and [text] tokens without starting a renderer.</summary>
-    private static string RenderQuotaBudgetWidget(TokenomicsDashboardSnapshot snapshot, string tab) {
-        var widget = new CompanionApp.Components.Widgets.Tokenomics.TokenomicsQuotaBudgetWidget();
-        Microsoft.AspNetCore.Components.ParameterView.FromDictionary(new Dictionary<string, object?> {
-            ["Snapshot"] = snapshot, ["SelectedTab"] = tab
-        }).SetParameterProperties(widget);
+    private static string RenderQuotaBudgetWidget(TokenomicsDashboardSnapshot snapshot, string tab) =>
+        RenderWidget<CompanionApp.Components.Widgets.Tokenomics.TokenomicsQuotaBudgetWidget>(snapshot, ("SelectedTab", tab));
+
+    private static string RenderWidget<T>(TokenomicsDashboardSnapshot snapshot, params (string Name, object? Value)[] parameters)
+        where T : Microsoft.AspNetCore.Components.ComponentBase, new() {
+        var widget = new T();
+        var values = new Dictionary<string, object?> { ["Snapshot"] = snapshot };
+        foreach (var (name, value) in parameters) values[name] = value;
+        Microsoft.AspNetCore.Components.ParameterView.FromDictionary(values).SetParameterProperties(widget);
         using var builder = new Microsoft.AspNetCore.Components.Rendering.RenderTreeBuilder();
-        typeof(CompanionApp.Components.Widgets.Tokenomics.TokenomicsQuotaBudgetWidget)
-            .GetMethod("BuildRenderTree", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(widget, [builder]);
+        typeof(T).GetMethod("BuildRenderTree", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(widget, [builder]);
 #pragma warning disable BL0006 // Inspect the compiled Razor output without starting an interactive server.
         var frames = builder.GetFrames();
         return string.Concat(frames.Array.Take(frames.Count).Select(frame => frame.FrameType switch {

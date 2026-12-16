@@ -44,7 +44,7 @@
                 {
                     @foreach (var rule in State.Document.Rules.Where(rule => ProfileConfigurationDocument.RuleName(rule).Contains(State.Search, StringComparison.OrdinalIgnoreCase)))
                     {
-                        <button type="button" class="profile-file-list-item @(ReferenceEquals(rule, State.SelectedRule) ? "is-selected" : "")"
+                        <button data-config-view type="button" class="profile-file-list-item @(ReferenceEquals(rule, State.SelectedRule) ? "is-selected" : "")"
                                 aria-pressed="@(ReferenceEquals(rule, State.SelectedRule) ? "true" : "false")"
                                 @onclick="() => SelectRuleAsync(rule)">
                             <span>@ProfileConfigurationDocument.RuleName(rule)</span>
@@ -57,7 +57,7 @@
                 {
                     @foreach (var profile in State.Document.Profiles.Where(profile => profile.Id.Contains(State.Search, StringComparison.OrdinalIgnoreCase)))
                     {
-                        <button type="button" class="profile-file-list-item @(ReferenceEquals(profile, State.SelectedProfile) ? "is-selected" : "")"
+                        <button data-config-view type="button" class="profile-file-list-item @(ReferenceEquals(profile, State.SelectedProfile) ? "is-selected" : "")"
                                 aria-pressed="@(ReferenceEquals(profile, State.SelectedProfile) ? "true" : "false")"
                                 @onclick="() => State.SelectedProfile = profile">
                             <span>@(string.IsNullOrEmpty(profile.Id) ? "(new profile)" : profile.Id)</span>

@@ -130,7 +130,7 @@
                     }
                     else if (setting.Name.ToLowerInvariant() is "logtoai" or "logtoconsole" or "logtoevents")
                     {
-                        <button id="@setting.Key" class="logging-event-summary small text-break" type="button"
+                        <button data-config-view id="@setting.Key" class="logging-event-summary small text-break" type="button"
                             disabled="@inactive"
                                 title="Edit event types" aria-haspopup="dialog" @onclick="() => EditEventTypes(setting)">
                             @EventTypeSummary(setting.DraftValue)
@@ -209,7 +209,7 @@
                 }
             </div>
             <div class="config-newhost-footer">
-                <button class="btn btn-sm btn-outline-secondary" type="button" @onclick="() => _editingEventTypes = null">Cancel</button>
+                <button data-config-view class="btn btn-sm btn-outline-secondary" type="button" @onclick="() => _editingEventTypes = null">Cancel</button>
                 <button class="btn btn-sm btn-primary" type="button" @onclick="SaveEventTypes">Save</button>
             </div>
         </div>

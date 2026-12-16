@@ -258,7 +258,7 @@
     private int _axisMaximum = 4;
     private int _timestampedEvaluations;
     private int PageCount => Math.Max(1, (_filteredEvents.Length + PageSize - 1) / PageSize);
-    private string IntervalLabel => Period switch { TokenomicsPeriod.Hourly => "per minute", TokenomicsPeriod.Daily => "per hour", _ => "per day" };
+    private string IntervalLabel => Period.IntervalLabel();
     private string TimelineDescription => $"{Number(_events.Length)} recorded governance evaluations, {IntervalLabel} in UTC. Individual governance flags and approval reasons are not captured.";
     private string ConditionDescription => string.Join(", ", _categories.Select((name, index) => $"{name}: {_categoryCounts[index]} evaluations"));
 
@@ -348,21 +348,11 @@
             return;
         }
         var latest = timed.Max(entry => entry.Timestamp!.Value);
-        var start = Period switch {
-            TokenomicsPeriod.Hourly => new DateTimeOffset(latest.Year, latest.Month, latest.Day, latest.Hour, 0, 0, TimeSpan.Zero),
-            TokenomicsPeriod.Daily => new DateTimeOffset(latest.Year, latest.Month, latest.Day, 0, 0, 0, TimeSpan.Zero),
-            _ => new DateTimeOffset(latest.Year, latest.Month, 1, 0, 0, 0, TimeSpan.Zero)
-        };
-        var count = Period switch { TokenomicsPeriod.Hourly => 60, TokenomicsPeriod.Daily => 24, _ => DateTime.DaysInMonth(start.Year, start.Month) };
-        var buckets = timed.ToLookup(entry => Period switch {
-            TokenomicsPeriod.Hourly => entry.Timestamp!.Value.Minute,
-            TokenomicsPeriod.Daily => entry.Timestamp!.Value.Hour,
-            _ => entry.Timestamp!.Value.Day - 1
-        });
-        _timeline = Enumerable.Range(0, count).Select(index => {
+        var anchor = Snapshot.RangeEndUtc ?? latest;
+        var buckets = timed.ToLookup(entry => Period.BucketIndex(anchor, entry.Timestamp!.Value));
+        _timeline = Period.Buckets(anchor).Select((timestamp, index) => {
             var entries = buckets[index].ToArray();
-            var timestamp = Period switch { TokenomicsPeriod.Hourly => start.AddMinutes(index), TokenomicsPeriod.Daily => start.AddHours(index), _ => start.AddDays(index) };
-            return (Label: timestamp.ToString(Period == TokenomicsPeriod.Monthly ? "MMM d" : "HH:mm", CultureInfo.InvariantCulture),
+            return (Label: Period.ReportLabel(timestamp),
                 Total: entries.Length, Counts: Enumerable.Range(0, _categories.Length).Select(category => entries.Count(entry => entry.Category == category)).ToArray());
         }).ToArray();
         _axisMaximum = Math.Max(4, (int)Math.Ceiling(_timeline.Max(bucket => bucket.Total) / 4.0) * 4);

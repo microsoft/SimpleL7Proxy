@@ -3,17 +3,21 @@ using System.Globalization;
 
 namespace CompanionApp.Tokenomics;
 
-/// <summary>Rolling time windows available across the Tokenomics dashboard.</summary>
+/// <summary>Time windows available across the Tokenomics dashboard; see <see cref="TokenomicsPeriods"/> for their boundaries.</summary>
 public enum TokenomicsPeriod {
     Hourly,
     Daily,
-    Monthly
+    Monthly,
+    Last24Hours,
+    Last7Days
 }
 
 /// <summary>Immutable dashboard data published as one consistent snapshot.</summary>
 public sealed record TokenomicsDashboardSnapshot {
     public bool IsSampleData { get; init; }
     public string SnapshotLabel { get; init; } = string.Empty;
+    /// <summary>End anchor of a period snapshot's window (now for live data, the latest event for replay); null otherwise.</summary>
+    public DateTimeOffset? RangeEndUtc { get; init; }
     public ImmutableArray<string> TimePeriods { get; init; } = [];
     public ImmutableArray<string> Tenants { get; init; } = [];
     public ImmutableArray<string> UserFilters { get; init; } = [];
@@ -35,6 +39,8 @@ public sealed record TokenomicsDashboardSnapshot {
         ImmutableDictionary<string, (int Unknown, int Total)>.Empty.WithComparers(StringComparer.Ordinal);
     public bool ConnectSpendPoints { get; init; } = true;
     public string UsageCoverage { get; init; } = string.Empty;
+    /// <summary>Explains what spend estimates include; empty when no price data is available.</summary>
+    public string SpendNote { get; init; } = string.Empty;
     public ImmutableArray<(string Name, int Requests, string Tokens, string Spend)> Applications { get; init; } = [];
     public ImmutableArray<(int X, int Y)> SpendLine { get; init; } = [];
     /// <summary>Connected runs of known spend; a run ends at a bucket whose spend is unknown or not yet observable.</summary>
@@ -43,6 +49,9 @@ public sealed record TokenomicsDashboardSnapshot {
     public string ModelDescription { get; init; } = string.Empty;
     public string ModelGradient { get; init; } = string.Empty;
     public ImmutableArray<(string Name, string Tokens, string Share, string Color)> Models { get; init; } = [];
+    /// <summary>Spend label per model row, keyed by model name; models without outcomes or price data have no entry.</summary>
+    public ImmutableDictionary<string, string> ModelSpend { get; init; } =
+        ImmutableDictionary<string, string>.Empty.WithComparers(StringComparer.Ordinal);
     public ImmutableArray<(string Name, string Amount, string Width, string Color)> TenantSpend { get; init; } = [];
     public ImmutableArray<(string Name, string Amount, string Width, string Color)> Quotas { get; init; } = [];
     public ImmutableArray<(int Rank, string Name, string Tenant, string Total, string Input, string Output, string Cached, string Spend, string Quota, string QuotaColor, string Color, string Sparkline)> Users { get; init; } = [];
@@ -54,6 +63,15 @@ public sealed record TokenomicsDashboardSnapshot {
     /// <summary>Current per-token prices for estimates; these are not historical billing rates.</summary>
     public ImmutableDictionary<string, (decimal Input, decimal CachedInput, decimal Output)> RoutingPrices { get; init; } =
         ImmutableDictionary<string, (decimal Input, decimal CachedInput, decimal Output)>.Empty.WithComparers(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Splits a "primary · detail" label, such as "$0.67 priced · 1 call / 13.9K tokens unpriced", so widgets can show the
+    /// detail as a smaller note. Labels without a separator return no detail.
+    /// </summary>
+    public static (string Primary, string? Detail) SplitLabel(string label) {
+        var separator = label.IndexOf(" · ", StringComparison.Ordinal);
+        return separator < 0 ? (label, null) : (label[..separator], label[(separator + 3)..]);
+    }
 
     public static TokenomicsDashboardSnapshot Sample { get; } = new() {
         IsSampleData = true,
@@ -255,7 +273,8 @@ public sealed class TokenomicsDashboardStore : IDisposable {
                     fields.GetValueOrDefault("RequestedModel") == modelFilter
                     || fields.GetValueOrDefault("ModelBefore") == modelFilter
                     || fields.GetValueOrDefault("ModelAfter") == modelFilter
-                    || fields.GetValueOrDefault("EffectiveModel") == modelFilter)))
+                    || fields.GetValueOrDefault("EffectiveModel") == modelFilter
+                    || TokenomicsModelResolver.Label(fields) == modelFilter)))
             .Select(group => group.Key).ToHashSet(StringComparer.Ordinal);
 
         // Create filtered snapshot by replacing the filtered collections
@@ -268,7 +287,8 @@ public sealed class TokenomicsDashboardStore : IDisposable {
                 (tenantFilter == null || fields.GetValueOrDefault("Workload") == tenantFilter)
                 && (userFilter == null || fields.GetValueOrDefault("UserId") == userFilter)
                 && (modelFilter == null || new[] { "RequestedModel", "ModelBefore", "ModelAfter" }
-                    .Any(key => fields.GetValueOrDefault(key) == modelFilter))).ToImmutableArray()
+                    .Any(key => fields.GetValueOrDefault(key) == modelFilter)
+                    || TokenomicsModelResolver.Label(fields) == modelFilter)).ToImmutableArray()
         };
     }
 

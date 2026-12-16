@@ -74,7 +74,7 @@ Canonical, **copy-paste-ready** configuration blocks for common deployment shape
 
 ### Configure Companion Authentication
 
-Protect **Companion App** with GitHub, Google, or OAuth2 bearer tokens; configure provider registration, Container App overrides, allowlists, callbacks, and session behavior.
+Protect **Companion App** with GitHub, Google, OAuth2 bearer tokens, or the platform's own authentication; configure provider registration, Container App overrides, allowlists, callbacks, and session behavior.
 
 [Configure Companion Authentication →](configure-companion-authentication.md)
 

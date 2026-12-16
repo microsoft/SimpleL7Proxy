@@ -253,11 +253,7 @@
     private int _requestCount;
     private int _axisMaximum = 4;
     private int PageCount => Math.Max(1, (_filteredDecisions.Length + PageSize - 1) / PageSize);
-    private string IntervalLabel => Period switch {
-        TokenomicsPeriod.Hourly => "per minute",
-        TokenomicsPeriod.Daily => "per hour",
-        _ => "per day"
-    };
+    private string IntervalLabel => Period.IntervalLabel();
     private string OutcomeDescription => $"{_requestCount} requests. " + string.Join(", ", _outcomes.Select(outcome => $"{outcome.Name}: {outcome.Count}"));
     private string TimelineDescription => $"{OutcomeDescription}. Latest evaluations {IntervalLabel} in UTC.";
 
@@ -301,30 +297,11 @@
 
     private void BuildTimeline() {
         var dated = _finalDecisions.Where(fields => Timestamp(fields) != DateTimeOffset.MinValue).ToArray();
-        var anchor = dated.Length == 0 ? DateTimeOffset.UtcNow : dated.Max(Timestamp);
-        var start = Period switch {
-            TokenomicsPeriod.Hourly => new DateTimeOffset(anchor.Year, anchor.Month, anchor.Day, anchor.Hour, 0, 0, TimeSpan.Zero),
-            TokenomicsPeriod.Daily => new DateTimeOffset(anchor.Year, anchor.Month, anchor.Day, 0, 0, 0, TimeSpan.Zero),
-            _ => new DateTimeOffset(anchor.Year, anchor.Month, 1, 0, 0, 0, TimeSpan.Zero)
-        };
-        var count = Period switch {
-            TokenomicsPeriod.Hourly => 60,
-            TokenomicsPeriod.Daily => 24,
-            _ => DateTime.DaysInMonth(anchor.Year, anchor.Month)
-        };
-        var buckets = dated.ToLookup(fields => Period switch {
-            TokenomicsPeriod.Hourly => Timestamp(fields).Minute,
-            TokenomicsPeriod.Daily => Timestamp(fields).Hour,
-            _ => Timestamp(fields).Day - 1
-        });
-        _timeline = Enumerable.Range(0, count).Select(index => {
+        var anchor = Snapshot.RangeEndUtc ?? (dated.Length == 0 ? DateTimeOffset.UtcNow : dated.Max(Timestamp));
+        var buckets = dated.ToLookup(fields => Period.BucketIndex(anchor, Timestamp(fields)));
+        _timeline = Period.Buckets(anchor).Select((bucket, index) => {
             var records = buckets[index].ToArray();
-            var label = Period switch {
-                TokenomicsPeriod.Hourly => start.AddMinutes(index).ToString("HH:mm", CultureInfo.InvariantCulture),
-                TokenomicsPeriod.Daily => start.AddHours(index).ToString("HH:mm", CultureInfo.InvariantCulture),
-                _ => start.AddDays(index).ToString("MMM d", CultureInfo.InvariantCulture)
-            };
-            return (Label: label, Total: records.Length, Segments: Segments(records));
+            return (Label: Period.ReportLabel(bucket), Total: records.Length, Segments: Segments(records));
         }).ToArray();
         if (dated.Length != _finalDecisions.Length) {
             var undated = _finalDecisions.Where(fields => Timestamp(fields) == DateTimeOffset.MinValue).ToArray();

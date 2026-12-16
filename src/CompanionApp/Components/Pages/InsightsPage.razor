@@ -44,7 +44,11 @@
                     </button>
                 </div>
                 <div class="card-body eventhub-card-body">
-                    <EventHubTopFilters EnvironmentOptions="@EnvironmentFilterOptions"
+                    <EventHubTopFilters WindowOptions="@WindowOptions"
+                                        SelectedWindow="@_selectedWindow"
+                                        SelectedWindowChanged="OnWindowUiChanged"
+                                        WindowTitle="@WindowTitle"
+                                        EnvironmentOptions="@EnvironmentFilterOptions"
                                         SelectedEnvironment="@SelectedEnvironmentFilter"
                                         SelectedEnvironmentChanged="OnEnvironmentUiChanged"
                                         ShowUserFilter="@_snapshot.HasUserInfo"
@@ -74,7 +78,11 @@
                 <button type="button" class="btn-close" aria-label="Close filters" @onclick="CloseFilterDialog"></button>
             </div>
             <div class="eventhub-filter-dialog-body">
-                <EventHubTopFilters EnvironmentOptions="@EnvironmentFilterOptions"
+                <EventHubTopFilters WindowOptions="@WindowOptions"
+                                    SelectedWindow="@_selectedWindow"
+                                    SelectedWindowChanged="OnWindowUiChanged"
+                                    WindowTitle="@WindowTitle"
+                                    EnvironmentOptions="@EnvironmentFilterOptions"
                                     SelectedEnvironment="@SelectedEnvironmentFilter"
                                     SelectedEnvironmentChanged="OnEnvironmentUiChanged"
                                     ShowUserFilter="@_snapshot.HasUserInfo"
@@ -2784,6 +2792,34 @@
         return Task.CompletedTask;
     }
 
+    private Task OnWindowUiChanged(string value)
+    {
+        _selectedWindow = string.IsNullOrWhiteSpace(value) ? ObservabilityWindows.DefaultLabel : value;
+        RefreshProjection();
+        return Task.CompletedTask;
+    }
+
+    private static readonly IReadOnlyList<string> WindowOptions = ObservabilityWindows.Options.Select(option => option.Label).ToArray();
+    private string _selectedWindow = ObservabilityWindows.DefaultLabel;
+
+    // Requests are kept for the configured retention; a local-file import keeps every request.
+    private TimeSpan? RetainedWindow => _publication is { IsReplay: false } publication
+        && publication.WindowEndUtc - publication.WindowStartUtc is { } retained && retained > TimeSpan.Zero
+            ? retained
+            : null;
+
+    private string WindowTitle => RetainedWindow is { } retained
+        ? $"Requests are kept for {ObservabilityWindows.Describe(retained)} (CompanionApp:EventHubMonitor:RequestRetentionHours)."
+        : "Every imported request is kept.";
+
+    private string WindowDetail(TimeSpan window)
+    {
+        var detail = $"last {ObservabilityWindows.Describe(window)}";
+        return RetainedWindow is { } retained && retained < window
+            ? $"{detail} · {ObservabilityWindows.Describe(retained)} retained"
+            : detail;
+    }
+
     private void OpenFilterDialog()
     {
         _isFilterDialogOpen = true;
@@ -2891,7 +2927,8 @@
         }
 
         var cache = ObservabilityProjectionCache.For(_publication);
-        _requestProjection = cache.GetRequests(EffectiveScopeId, SelectedEnvironmentFilter, SelectedUserFilter, SelectedModelFilter);
+        _requestProjection = cache.GetRequests(EffectiveScopeId, SelectedEnvironmentFilter, SelectedUserFilter, SelectedModelFilter,
+            window: ObservabilityWindows.Duration(_selectedWindow));
         _historyItems = _circuitView!.SelectRows(_requestProjection.HistoryItems);
         _insightsProjection = cache.GetInsights(_requestProjection, _selectedUserShareMetricKey, _selectedTrendMetricKeys);
         var selectionChanged = false;
@@ -2981,6 +3018,9 @@
         }
 
         var stats = _snapshot.Stats;
+        var window = _requestProjection?.Window ?? ObservabilityWindows.Duration(_selectedWindow);
+        var windowStats = _requestProjection?.WindowStats
+            ?? new RequestWindowStats(stats.TotalRequests, stats.Failed, stats.SuccessRate, stats.AvgLatencyMs, stats.AverageRequestSizeBytes);
         var cb = _snapshot.CircuitBreaker;
         var serverErrors = _snapshot.ServerErrors;
         var lastCode = cb.LastErrorCode is { } code ? code.ToString() : "-";
@@ -2998,20 +3038,20 @@
 
         return new[]
         {
-            // Derived from the request stream (retained in the store for one hour).
-            new StatTile("Request", stats.TotalRequests.ToString("N0"), "last hour",
-                stats.SuccessRate >= 95 ? "success" : "warning",
+            // Request totals follow the selected window; rates, enqueue counts and fleet values stay global.
+            new StatTile("Request", windowStats.TotalRequests.ToString("N0"), WindowDetail(window),
+                windowStats.SuccessRate >= 95 ? "success" : "warning",
                 new[]
                 {
                     new TileMetric("Req / sec", stats.RequestsPerSecond.ToString("0.#")),
-                    new TileMetric("Success", $"{stats.SuccessRate:0.#}%"),
-                    new TileMetric("Failed", stats.Failed.ToString("N0")),
+                    new TileMetric("Success", $"{windowStats.SuccessRate:0.#}%"),
+                    new TileMetric("Failed", windowStats.Failed.ToString("N0")),
                     new TileMetric("Enqueued", stats.EnqueuedCount.ToString("N0")),
                     new TileMetric("Processing", stats.ProcessingCount.ToString("N0")),
-                    new TileMetric("Completed", stats.CompletedCount.ToString("N0")),
-                    new TileMetric("Avg size", FormatBytes(stats.AverageRequestSizeBytes)),
+                    new TileMetric("Completed", windowStats.TotalRequests.ToString("N0")),
+                    new TileMetric("Avg size", FormatBytes(windowStats.AverageRequestSizeBytes)),
                 }),
-            new StatTile("Server", $"{stats.AvgLatencyMs:0} ms", "backend avg", "info",
+            new StatTile("Server", $"{windowStats.AvgLatencyMs:0} ms", "backend avg", "info",
                 new[]
                 {
                     new TileMetric("Probe", $"{stats.BackendProbeLatencyMs:0} ms"),
@@ -3463,9 +3503,11 @@
 
     private static string GetTrendSlotLabel(TrendSlot slot)
     {
+        // Slots longer than an hour come from the 24 h and 7 d windows and need the date.
+        var format = slot.EndExclusiveUtc - slot.StartUtc > TimeSpan.FromHours(1) ? "MMM d HH:mm" : "HH:mm";
         var start = slot.StartUtc.ToLocalTime();
         var end = slot.EndExclusiveUtc.AddMinutes(-1).ToLocalTime();
-        return start == end ? $"Requests at {start:HH:mm}" : $"Requests from {start:HH:mm} to {end:HH:mm}";
+        return start == end ? $"Requests at {start.ToString(format)}" : $"Requests from {start.ToString(format)} to {end.ToString(format)}";
     }
 
     private string GetTrendSlotAxisLabel(int slotIndex)
@@ -3476,8 +3518,12 @@
             return string.Empty;
         }
 
-        var minutesAgo = (int)Math.Max(0, Math.Round((DateTimeOffset.UtcNow - slots[slotIndex].EndExclusiveUtc).TotalMinutes));
-        return minutesAgo <= 0 ? "now" : $"{minutesAgo}m";
+        var ago = DateTimeOffset.UtcNow - slots[slotIndex].EndExclusiveUtc;
+        var minutesAgo = (int)Math.Max(0, Math.Round(ago.TotalMinutes));
+        return minutesAgo <= 0 ? "now"
+            : minutesAgo < 120 ? $"{minutesAgo}m"
+            : minutesAgo < 2 * 24 * 60 ? $"{Math.Round(ago.TotalHours)}h"
+            : $"{Math.Round(ago.TotalDays)}d";
     }
 
     private string GetTrendSlotPanelLeft(int slotIndex)

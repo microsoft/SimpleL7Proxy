@@ -19,19 +19,38 @@ window.userPreferences = {
     clear: function (name) {
         document.cookie = name + "=; path=/; Max-Age=0; SameSite=Lax";
     },
-    getSessionFlag: function (name) {
+    // Flags persist per browser in local storage so a dismissal survives new tabs and restarts.
+    getPersistentFlag: function (name) {
         try {
-            return sessionStorage.getItem(name) === "true";
+            return localStorage.getItem(name) === "true";
         } catch {
             return false;
         }
     },
-    setSessionFlag: function (name) {
+    setPersistentFlag: function (name) {
         try {
-            sessionStorage.setItem(name, "true");
+            localStorage.setItem(name, "true");
         } catch {
-            // Session storage is best-effort when browser privacy settings block it.
+            // Local storage is best-effort when browser privacy settings block it.
         }
+    },
+    // Enhanced navigation re-syncs the layout to the server markup, which shows the warning again.
+    refreshAuthenticationWarning: function () {
+        const warning = document.querySelector("[data-authentication-warning]");
+        if (warning) {
+            delete warning.dataset.initialized;
+        }
+        window.userPreferences.initializeAuthenticationWarning();
+    },
+    registerEnhancedNavigation: function () {
+        if (window.userPreferences.enhancedNavigationRegistered
+            || !window.Blazor
+            || typeof window.Blazor.addEventListener !== "function") {
+            return;
+        }
+
+        window.Blazor.addEventListener("enhancedload", window.userPreferences.refreshAuthenticationWarning);
+        window.userPreferences.enhancedNavigationRegistered = true;
     },
     initializeAuthenticationWarning: function () {
         const warning = document.querySelector("[data-authentication-warning]");
@@ -41,7 +60,7 @@ window.userPreferences = {
 
         warning.dataset.initialized = "true";
         const status = document.querySelector("[data-authentication-status]");
-        if (window.userPreferences.getSessionFlag("companion-authentication-warning-dismissed")) {
+        if (window.userPreferences.getPersistentFlag("companion-authentication-warning-dismissed")) {
             warning.hidden = true;
             if (status) {
                 status.hidden = false;
@@ -109,7 +128,7 @@ document.addEventListener("click", function (event) {
     const dismissButton = event.target.closest("[data-dismiss-authentication-warning]");
     if (dismissButton) {
         const warning = dismissButton.closest("[data-authentication-warning]");
-        window.userPreferences.setSessionFlag("companion-authentication-warning-dismissed");
+        window.userPreferences.setPersistentFlag("companion-authentication-warning-dismissed");
         warning.hidden = true;
         const status = document.querySelector("[data-authentication-status]");
         if (status) {
@@ -129,6 +148,8 @@ document.addEventListener("click", function (event) {
 });
 
 window.addEventListener("DOMContentLoaded", function () {
+    window.userPreferences.registerEnhancedNavigation();
     window.userPreferences.initializeAuthenticationWarning();
 });
+window.userPreferences.registerEnhancedNavigation();
 window.userPreferences.initializeAuthenticationWarning();

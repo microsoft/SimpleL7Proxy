@@ -3,6 +3,7 @@ using System.Collections.Immutable;
 using System.Text.RegularExpressions;
 using CompanionApp.Components.Shared;
 using CompanionApp.Components.Shared.EventHub;
+using CompanionApp.Tokenomics;
 
 namespace CompanionApp.Observability;
 
@@ -17,10 +18,15 @@ public sealed class ObservabilityRequestProjection
     private readonly string SelectedUserFilter;
     private readonly string SelectedModelFilter;
     private readonly string SelectedApplicationFilter;
+    private readonly ApplicationNames _applicationNames;
+    private readonly DateTimeOffset? _windowStartUtc;
     private const bool IsConnected = true;
 
-    internal ObservabilityRequestProjection(MonitorSnapshot snapshot, ObservabilityMonitorSnapshot frozenSnapshot, IReadOnlyDictionary<MultiRequestStatusItem, ObservedRequestSnapshot> sourceRequests, IReadOnlyList<ProxyMetricsCatalog.ScopeOption> scopes, string scopeId, string environment, string user, string model, string application)
+    internal ObservabilityRequestProjection(MonitorSnapshot snapshot, ObservabilityMonitorSnapshot frozenSnapshot, IReadOnlyDictionary<MultiRequestStatusItem, ObservedRequestSnapshot> sourceRequests, IReadOnlyList<ProxyMetricsCatalog.ScopeOption> scopes, string scopeId, string environment, string user, string model, string application, ApplicationNames? applicationNames = null, TimeSpan? window = null)
     {
+        _applicationNames = applicationNames ?? ApplicationNames.Empty;
+        Window = window;
+        _windowStartUtc = window is { } duration ? frozenSnapshot.TimestampUtc - duration : null;
         _snapshot = snapshot;
         Snapshot = frozenSnapshot;
         _sourceRequests = sourceRequests;
@@ -30,7 +36,8 @@ public sealed class ObservabilityRequestProjection
         SelectedUserFilter = user;
         SelectedModelFilter = model;
         SelectedApplicationFilter = application;
-        AnalyticsRequests = FilterHistoryItemsByScope().Where(MatchesSelectedFilters).ToImmutableArray();
+        AnalyticsRequests = FilterHistoryItemsByScope().Where(MatchesSelectedFilters).Where(IsInWindow).ToImmutableArray();
+        WindowStats = RequestWindowStats.Summarize(_snapshot.Requests.Where(IsInWindow));
         FilteredRequests = AnalyticsRequests.Select(item => _sourceRequests[item]).ToImmutableArray();
         HistoryItems = FilteredRequests.Where(item => !string.Equals(item.EventType, "S7P-BackendRequest", StringComparison.OrdinalIgnoreCase)).ToImmutableArray();
         EnvironmentFilterOptions = BuildEnvironmentFilterOptions();
@@ -48,6 +55,10 @@ public sealed class ObservabilityRequestProjection
     }
 
     public ObservabilityMonitorSnapshot Snapshot { get; }
+    /// <summary>Selected time window, or null for every retained request.</summary>
+    public TimeSpan? Window { get; }
+    /// <summary>Completed-request totals for the window across all scopes and filters, like the monitor's global stats.</summary>
+    public RequestWindowStats WindowStats { get; }
     public IReadOnlyList<ObservedRequestSnapshot> FilteredRequests { get; }
     public IReadOnlyList<ObservedRequestSnapshot> HistoryItems { get; }
     internal MonitorSnapshot AnalyticsSnapshot => _snapshot;
@@ -65,12 +76,25 @@ public sealed class ObservabilityRequestProjection
     public IReadOnlyList<ApplicationCount> SuccessfulApplications { get; }
     public IReadOnlyList<ApplicationCount> FailedApplications { get; }
 
-    private static string? ResolveApplication(MultiRequestStatusItem item)
+    // Groups and filters by the configured display name, falling back to the validated caller app ID.
+    private string? ResolveApplication(MultiRequestStatusItem item)
     {
         var value = FirstPhaseValue(item.Phases, "ValidatedCallerAppId")
             ?? ExtractHeaderValue(item.RequestHeadersText, "ValidatedCallerAppId");
-        return Guid.TryParse(value, out var caller) && caller != Guid.Empty ? caller.ToString("D") : null;
+        return _applicationNames.Label(value);
     }
+
+    /// <summary>Returns the proxy's route label for a request, used to name requests that record no model.</summary>
+    internal static string? ResolveRoute(MultiRequestStatusItem item)
+    {
+        return FirstPhaseValue(item.Phases, "MatchedRoute")
+            ?? ExtractHeaderValue(item.RequestHeadersText, "MatchedRoute")
+            ?? ExtractHeaderValue(item.ResponseHeadersText, "MatchedRoute");
+    }
+
+    // Requests without a known time stay visible in every window rather than disappearing.
+    private bool IsInWindow(MultiRequestStatusItem item) =>
+        _windowStartUtc is not { } start || ObservabilityRequestTime.Resolve(item) is not { } time || time >= start;
 
     private IReadOnlyList<ApplicationCount> BuildApplicationCounts(bool success) => AnalyticsRequests
         .Where(item => item.EventType is "S7P-ProxyRequest" or "S7P-ProxyRequestExpired")
@@ -103,7 +127,7 @@ public sealed class ObservabilityRequestProjection
 
         static string NormalizeModel(string? model)
         {
-            return string.IsNullOrWhiteSpace(model) ? "(unknown model)" : model.Trim();
+            return string.IsNullOrWhiteSpace(model) ? TokenomicsModelResolver.NoModel : model.Trim();
         }
 
         static string NormalizePriority(string? priority)
@@ -206,7 +230,7 @@ public sealed class ObservabilityRequestProjection
                 }
             }
 
-            return NormalizeModel(null);
+            return TokenomicsModelResolver.NoModelLabel(ResolveRoute(item));
         }
 
         string ResolveBackendLabel(MultiRequestStatusItem item, string? fallbackLabel)

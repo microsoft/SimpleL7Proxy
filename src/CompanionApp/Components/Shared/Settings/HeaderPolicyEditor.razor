@@ -46,37 +46,37 @@
         <section class="header-policy-section" aria-labelledby="header-policy-summary-heading">
             <h3 id="header-policy-summary-heading">Summary</h3>
             <div class="header-policy-summary-grid">
-                <button type="button" class="header-policy-summary-card" disabled="@(requiredHeaders is null)"
+                <button data-config-view type="button" class="header-policy-summary-card" disabled="@(requiredHeaders is null)"
                         @onclick="() => OpenHeaderSetAsync(requiredHeaders)">
                     <span>Required headers</span>
                     <strong>@CountValues(requiredHeaders)</strong>
                     <small>Headers must be present</small>
                 </button>
-                <button type="button" class="header-policy-summary-card" disabled="@(validatedHeaders is null)"
+                <button data-config-view type="button" class="header-policy-summary-card" disabled="@(validatedHeaders is null)"
                         @onclick="() => OpenHeaderSetAsync(validatedHeaders)">
                     <span>Validated headers</span>
                     <strong>@(validationParseError is null ? validationRules.Count.ToString() : "!")</strong>
                     <small>Values must match an allowlist</small>
                 </button>
-                <button type="button" class="header-policy-summary-card" disabled="@(blockedHeaders is null)"
+                <button data-config-view type="button" class="header-policy-summary-card" disabled="@(blockedHeaders is null)"
                         @onclick="() => OpenHeaderSetAsync(blockedHeaders)">
                     <span>Blocked headers</span>
                     <strong>@CountValues(blockedHeaders)</strong>
                     <small>Removed from requests</small>
                 </button>
-                <button type="button" class="header-policy-summary-card" disabled="@(strippedRequestHeaders is null)"
+                <button data-config-view type="button" class="header-policy-summary-card" disabled="@(strippedRequestHeaders is null)"
                         @onclick="() => OpenHeaderSetAsync(strippedRequestHeaders)">
                     <span>Removed before backend</span>
                     <strong>@CountValues(strippedRequestHeaders)</strong>
                     <small>Stripped from requests</small>
                 </button>
-                <button type="button" class="header-policy-summary-card" disabled="@(strippedResponseHeaders is null)"
+                <button data-config-view type="button" class="header-policy-summary-card" disabled="@(strippedResponseHeaders is null)"
                         @onclick="() => OpenHeaderSetAsync(strippedResponseHeaders)">
                     <span>Removed before client</span>
                     <strong>@CountValues(strippedResponseHeaders)</strong>
                     <small>Stripped from responses</small>
                 </button>
-                <button type="button" class="header-policy-summary-card" disabled="@(dependencyHeaders is null)"
+                <button data-config-view type="button" class="header-policy-summary-card" disabled="@(dependencyHeaders is null)"
                         @onclick="() => OpenHeaderSetAsync(dependencyHeaders)">
                     <span>Dependency headers</span>
                     <strong>@CountValues(dependencyHeaders)</strong>
@@ -230,7 +230,7 @@
                             }
                         </div>
                         <div>
-                            <button type="button" class="btn btn-outline-secondary" @onclick="CancelValidationRuleAsync">Cancel</button>
+                            <button data-config-view type="button" class="btn btn-outline-secondary" @onclick="CancelValidationRuleAsync">Cancel</button>
                             <button type="submit" class="btn btn-primary">Save</button>
                         </div>
                     </div>
@@ -262,7 +262,7 @@
                                     var rule = validationRules[index];
                                     <tr>
                                         <td>
-                                            <button type="button" class="validation-rule-link"
+                                            <button data-config-view type="button" class="validation-rule-link"
                                                     @onclick="() => EditValidationRule(ruleIndex)">
                                                 @rule.HeaderName
                                             </button>
@@ -340,7 +340,7 @@
                         <div class="text-danger small mt-2" role="alert">@_headerSetError</div>
                     }
                     <div class="header-set-form-actions">
-                        <button type="button" class="btn btn-outline-secondary" @onclick="CancelAddHeader">Cancel</button>
+                        <button data-config-view type="button" class="btn btn-outline-secondary" @onclick="CancelAddHeader">Cancel</button>
                         <button type="submit" class="btn btn-primary">Add</button>
                     </div>
                 </form>

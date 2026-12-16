@@ -1,5 +1,6 @@
 ﻿@namespace CompanionApp.Components.Layout
 @inherits LayoutComponentBase
+@using Microsoft.AspNetCore.Components.Authorization
 @inject CompanionApp.Components.Shared.UserPreferencesService Preferences
 @inject IConfiguration Configuration
 
@@ -107,6 +108,16 @@
         <button type="button" data-show-authentication-warning>Review setup</button>
     </div>
 }
+@if (_platformProvider is not null)
+{
+    <div class="authentication-status authentication-status-platform" role="status">
+        <strong>Authentication: Platform (@_platformProvider)</strong>
+        @if (!string.IsNullOrWhiteSpace(_signedInName))
+        {
+            <span>Signed in as @_signedInName</span>
+        }
+    </div>
+}
 
 <div class="page">
     <div class="sidebar">
@@ -137,10 +148,38 @@
 
 @code {
     private bool _showAuthenticationWarning;
+    private string? _platformProvider;
+    private string? _signedInName;
+
+    [CascadingParameter]
+    private Task<AuthenticationState>? AuthenticationState { get; set; }
 
     protected override void OnInitialized()
     {
         _showAuthenticationWarning = !Configuration.GetValue<bool>("CompanionApp:Authentication:Enabled");
+    }
+
+    protected override async Task OnParametersSetAsync()
+    {
+        _platformProvider = null;
+        _signedInName = null;
+        if (_showAuthenticationWarning
+            || AuthenticationState is null
+            || !string.Equals(Configuration["CompanionApp:Authentication:Provider"],
+                CompanionApp.Authentication.PlatformAuthenticationHandler.SchemeName, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        var user = (await AuthenticationState).User;
+        if (user.Identity?.IsAuthenticated != true)
+        {
+            return;
+        }
+
+        _platformProvider = CompanionApp.Authentication.PlatformAuthenticationHandler.DescribeIdentityProvider(
+            user.FindFirst(CompanionApp.Authentication.PlatformAuthenticationHandler.IdentityProviderClaimType)?.Value);
+        _signedInName = user.Identity.Name;
     }
 
     protected override async Task OnAfterRenderAsync(bool firstRender)

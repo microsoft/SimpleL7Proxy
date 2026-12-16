@@ -306,7 +306,7 @@
     private DateTimeOffset? _firstOutcomeTime;
     private DateTimeOffset? _lastOutcomeTime;
     private int PageCount => Math.Max(1, (_filteredRows.Length + PageSize - 1) / PageSize);
-    private string IntervalLabel => Period switch { TokenomicsPeriod.Hourly => "per minute", TokenomicsPeriod.Daily => "per hour", _ => "per day" };
+    private string IntervalLabel => Period.IntervalLabel();
     private string WindowDescription => _firstOutcomeTime is { } start && _lastOutcomeTime is { } end
         ? $"{Period} selection. Recorded outcome times: {start:yyyy-MM-dd HH:mm:ss} to {end:yyyy-MM-dd HH:mm:ss} UTC."
         : $"{Period} selection. No timestamped request outcomes recorded.";
@@ -393,23 +393,13 @@
             _rateAxisMaximum = 5;
             return;
         }
-        var start = Period switch {
-            TokenomicsPeriod.Hourly => new DateTimeOffset(latest.Year, latest.Month, latest.Day, latest.Hour, 0, 0, TimeSpan.Zero),
-            TokenomicsPeriod.Daily => new DateTimeOffset(latest.Year, latest.Month, latest.Day, 0, 0, 0, TimeSpan.Zero),
-            _ => new DateTimeOffset(latest.Year, latest.Month, 1, 0, 0, 0, TimeSpan.Zero)
-        };
-        var count = Period switch { TokenomicsPeriod.Hourly => 60, TokenomicsPeriod.Daily => 24, _ => DateTime.DaysInMonth(start.Year, start.Month) };
-        var buckets = timed.ToLookup(row => Period switch {
-            TokenomicsPeriod.Hourly => row.OutcomeTime!.Value.Minute,
-            TokenomicsPeriod.Daily => row.OutcomeTime!.Value.Hour,
-            _ => row.OutcomeTime!.Value.Day - 1
-        });
-        _timeline = Enumerable.Range(0, count).Select(index => {
+        var anchor = Snapshot.RangeEndUtc ?? latest;
+        var buckets = timed.ToLookup(row => Period.BucketIndex(anchor, row.OutcomeTime!.Value));
+        _timeline = Period.Buckets(anchor).Select((time, index) => {
             var rows = buckets[index].ToArray();
             var samples = rows.Where(row => row.Latency.HasValue).Select(row => row.Latency!.Value).Order().ToArray();
             var stats = Summarize("", rows);
-            var time = Period switch { TokenomicsPeriod.Hourly => start.AddMinutes(index), TokenomicsPeriod.Daily => start.AddHours(index), _ => start.AddDays(index) };
-            var label = time.ToString(Period == TokenomicsPeriod.Monthly ? "MMM d" : "HH:mm", CultureInfo.InvariantCulture);
+            var label = Period.ReportLabel(time);
             return new TimeBucket(label, stats.Responses, samples.Length,
                 _percentiles.Select(percentile => Percentile(samples, percentile)).ToArray(),
                 [Rate(stats.Errors, stats.Responses), Rate(stats.Throttles, stats.Responses)]);
