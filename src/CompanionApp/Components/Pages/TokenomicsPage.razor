@@ -42,7 +42,7 @@
                                 class="@(period == _selectedPeriod ? "is-selected" : string.Empty)"
                                 aria-checked="@(period == _selectedPeriod ? "true" : "false")"
                                 @onclick="() => SelectPeriod(period)">
-                            @period
+                            @(period.DisplayName())
                         </button>
                     }
                 </div>

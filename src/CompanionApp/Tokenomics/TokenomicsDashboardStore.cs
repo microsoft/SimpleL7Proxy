@@ -3,17 +3,21 @@ using System.Globalization;
 
 namespace CompanionApp.Tokenomics;
 
-/// <summary>Rolling time windows available across the Tokenomics dashboard.</summary>
+/// <summary>Time windows available across the Tokenomics dashboard; see <see cref="TokenomicsPeriods"/> for their boundaries.</summary>
 public enum TokenomicsPeriod {
     Hourly,
     Daily,
-    Monthly
+    Monthly,
+    Last24Hours,
+    Last7Days
 }
 
 /// <summary>Immutable dashboard data published as one consistent snapshot.</summary>
 public sealed record TokenomicsDashboardSnapshot {
     public bool IsSampleData { get; init; }
     public string SnapshotLabel { get; init; } = string.Empty;
+    /// <summary>End anchor of a period snapshot's window (now for live data, the latest event for replay); null otherwise.</summary>
+    public DateTimeOffset? RangeEndUtc { get; init; }
     public ImmutableArray<string> TimePeriods { get; init; } = [];
     public ImmutableArray<string> Tenants { get; init; } = [];
     public ImmutableArray<string> UserFilters { get; init; } = [];

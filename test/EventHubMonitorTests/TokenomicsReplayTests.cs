@@ -1258,6 +1258,81 @@ public sealed class TokenomicsReplayTests {
         Assert.AreEqual(("$1.20", (string?)null), TokenomicsDashboardSnapshot.SplitLabel("$1.20"));
     }
 
+    [TestMethod]
+    public async Task RollingPeriods_CoverTrailingBucketsAndCalendarPeriodsStayUnchanged() {
+        var (store, replay) = await ReplayAsync([
+            Event("latest", "RequestOutcome", timestamp: "2026-01-08T10:30:00Z"),
+            Event("day-edge-in", "RequestOutcome", timestamp: "2026-01-07T11:15:00Z"),
+            Event("day-edge-out", "RequestOutcome", timestamp: "2026-01-07T10:45:00Z"),
+            Event("week-edge-in", "RequestOutcome", timestamp: "2026-01-02T09:00:00Z"),
+            Event("week-edge-out", "RequestOutcome", timestamp: "2026-01-01T23:00:00Z"),
+            Event("decision-latest", "PolicyDecision", timestamp: "2026-01-08T10:30:00Z"),
+            Event("decision-first-hour", "PolicyDecision", timestamp: "2026-01-07T11:15:00Z")
+        ]);
+        using (store)
+        using (replay) {
+            var day = store.GetSnapshot(TokenomicsPeriod.Last24Hours);
+            Assert.AreEqual(24, day.Trend.Length);
+            Assert.AreEqual("11", day.Trend[0].Date, "Last 24 h starts at the hour after the anchor's hour, a day earlier.");
+            Assert.AreEqual("10", day.Trend[^1].Date);
+            Assert.AreEqual("240", day.TotalTokens);
+            CollectionAssert.AreEqual(new[] { "Last 24 h" }, day.TimePeriods.ToArray());
+            Assert.AreEqual(DateTimeOffset.Parse("2026-01-08T10:30:00Z", CultureInfo.InvariantCulture), day.RangeEndUtc);
+            var limits = new TokenomicsSettings {
+                DefaultLimitsAndBudgets = new LimitsAndBudgets { HourlyTokenLimit = 1000, DailyTokenLimit = 1000, MonthlyTokenLimit = 1000 }
+            };
+            bool HasQuota(TokenomicsPeriod period) => ((TokenomicsDashboardSnapshot)typeof(TokenomicsEventReplay)
+                .GetMethod("CreateSnapshot", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(replay, [period, day.RangeEndUtc, new Dictionary<string, ModelTokenPricing>(), limits])!).HasQuotaData;
+            Assert.IsTrue(HasQuota(TokenomicsPeriod.Daily));
+            Assert.IsFalse(HasQuota(TokenomicsPeriod.Last24Hours), "Quota limits apply to calendar periods only.");
+            Assert.IsFalse(HasQuota(TokenomicsPeriod.Last7Days));
+
+            var week = store.GetSnapshot(TokenomicsPeriod.Last7Days);
+            CollectionAssert.AreEqual(new[] { "2", "3", "4", "5", "6", "7", "8" }, week.Trend.Select(point => point.Date).ToArray());
+            Assert.AreEqual("480", week.TotalTokens);
+
+            Assert.AreEqual("120", store.GetSnapshot(TokenomicsPeriod.Hourly).TotalTokens);
+            Assert.AreEqual("120", store.GetSnapshot(TokenomicsPeriod.Daily).TotalTokens);
+            Assert.AreEqual("600", store.GetSnapshot(TokenomicsPeriod.Monthly).TotalTokens);
+            Assert.AreEqual(31, store.GetSnapshot(TokenomicsPeriod.Monthly).Trend.Length);
+
+            var report = new CompanionApp.Components.Widgets.Tokenomics.PolicyDecisionsReportContent();
+            Microsoft.AspNetCore.Components.ParameterView.FromDictionary(new Dictionary<string, object?> {
+                ["Snapshot"] = day, ["Period"] = TokenomicsPeriod.Last24Hours
+            }).SetParameterProperties(report);
+            typeof(CompanionApp.Components.Widgets.Tokenomics.PolicyDecisionsReportContent)
+                .GetMethod("OnParametersSet", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(report, null);
+            var timeline = ((Array)typeof(CompanionApp.Components.Widgets.Tokenomics.PolicyDecisionsReportContent)
+                .GetField("_timeline", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(report)!)
+                .Cast<System.Runtime.CompilerServices.ITuple>().ToArray();
+            Assert.AreEqual(24, timeline.Length);
+            Assert.AreEqual("11:00", timeline[0][0]);
+            Assert.AreEqual(1, timeline[0][1]);
+            Assert.AreEqual("10:00", timeline[^1][0]);
+            Assert.AreEqual(1, timeline[^1][1]);
+        }
+    }
+
+    [TestMethod]
+    public void Periods_DefineWindowsBucketsAndLabels() {
+        var anchor = DateTimeOffset.Parse("2026-02-10T13:45:10Z", CultureInfo.InvariantCulture);
+        DateTimeOffset At(string value) => DateTimeOffset.Parse(value, CultureInfo.InvariantCulture);
+        Assert.AreEqual((At("2026-02-10T13:00:00Z"), At("2026-02-10T14:00:00Z")), TokenomicsPeriod.Hourly.Window(anchor));
+        Assert.AreEqual((At("2026-02-10T00:00:00Z"), At("2026-02-11T00:00:00Z")), TokenomicsPeriod.Daily.Window(anchor));
+        Assert.AreEqual((At("2026-02-01T00:00:00Z"), At("2026-03-01T00:00:00Z")), TokenomicsPeriod.Monthly.Window(anchor));
+        Assert.AreEqual((At("2026-02-09T14:00:00Z"), At("2026-02-10T14:00:00Z")), TokenomicsPeriod.Last24Hours.Window(anchor));
+        Assert.AreEqual((At("2026-02-04T00:00:00Z"), At("2026-02-11T00:00:00Z")), TokenomicsPeriod.Last7Days.Window(anchor));
+        CollectionAssert.AreEqual(new[] { 60, 24, 28, 24, 7 }, Enum.GetValues<TokenomicsPeriod>().Select(period => period.Buckets(anchor).Length).ToArray());
+        Assert.AreEqual(-1, TokenomicsPeriod.Last24Hours.BucketIndex(anchor, At("2026-02-09T13:59:59Z")));
+        Assert.AreEqual(0, TokenomicsPeriod.Last24Hours.BucketIndex(anchor, At("2026-02-09T14:00:00Z")));
+        Assert.AreEqual(6, TokenomicsPeriod.Last7Days.BucketIndex(anchor, anchor));
+        CollectionAssert.AreEqual(new[] { "This hour (UTC)", "Today (UTC)", "This month (UTC)", "Last 24 h", "Last 7 d" },
+            Enum.GetValues<TokenomicsPeriod>().Select(period => period.DisplayName()).ToArray());
+        Assert.AreEqual("Feb 4", TokenomicsPeriod.Last7Days.ReportLabel(At("2026-02-04T00:00:00Z")));
+        Assert.AreEqual("per hour", TokenomicsPeriod.Last24Hours.IntervalLabel());
+    }
+
     private async Task<(TokenomicsDashboardStore Store, TokenomicsEventReplay Replay)> ReplayAsync(IEnumerable<string> records,
         ApplicationNames? applicationNames = null) {
         var store = new TokenomicsDashboardStore();

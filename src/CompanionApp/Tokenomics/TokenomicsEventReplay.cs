@@ -179,21 +179,9 @@ public sealed class TokenomicsEventReplay : BackgroundService {
             };
         };
         var anchor = (rangeEnd ?? _timeProvider.GetUtcNow()).ToUniversalTime();
-        DateTimeOffset? windowStart = period switch {
-            TokenomicsPeriod.Hourly => new DateTimeOffset(
-                anchor.Year, anchor.Month, anchor.Day, anchor.Hour, 0, 0, TimeSpan.Zero),
-            TokenomicsPeriod.Daily => new DateTimeOffset(
-                anchor.Year, anchor.Month, anchor.Day, 0, 0, 0, TimeSpan.Zero),
-            TokenomicsPeriod.Monthly => new DateTimeOffset(
-                anchor.Year, anchor.Month, 1, 0, 0, 0, TimeSpan.Zero),
-            _ => null
-        };
-        DateTimeOffset? windowEnd = period switch {
-            TokenomicsPeriod.Hourly => windowStart!.Value.AddHours(1),
-            TokenomicsPeriod.Daily => windowStart!.Value.AddDays(1),
-            TokenomicsPeriod.Monthly => windowStart!.Value.AddMonths(1),
-            _ => null
-        };
+        (DateTimeOffset Start, DateTimeOffset End)? window = period is { } selectedPeriod ? selectedPeriod.Window(anchor) : null;
+        DateTimeOffset? windowStart = window?.Start;
+        DateTimeOffset? windowEnd = window?.End;
         string? Application(IReadOnlyDictionary<string, string> fields) =>
             _applicationNames.Label(fields.GetValueOrDefault("ValidatedCallerAppId"));
         // Without Workload or Tenant, group by the validated caller app (shown by name), else by the matched route.
@@ -224,20 +212,12 @@ public sealed class TokenomicsEventReplay : BackgroundService {
                 DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var timestamp)
                 ? timestamp
                 : null;
-        DateTimeOffset Bucket(DateTimeOffset timestamp) {
-            var utc = timestamp.UtcDateTime;
-            return period switch {
-                TokenomicsPeriod.Hourly => new DateTimeOffset(
-                    utc.Year, utc.Month, utc.Day, utc.Hour, utc.Minute, 0, TimeSpan.Zero),
-                TokenomicsPeriod.Daily => new DateTimeOffset(
-                    utc.Year, utc.Month, utc.Day, utc.Hour, 0, 0, TimeSpan.Zero),
-                _ => new DateTimeOffset(utc.Year, utc.Month, utc.Day, 0, 0, 0, TimeSpan.Zero)
-            };
-        }
+        // Unfiltered snapshots bucket by day, like the monthly period.
+        DateTimeOffset Bucket(DateTimeOffset timestamp) => (period ?? TokenomicsPeriod.Monthly).BucketStart(timestamp);
         string BucketLabel(DateTimeOffset timestamp) => period switch {
             TokenomicsPeriod.Hourly => timestamp.ToString("mm", culture),
-            TokenomicsPeriod.Daily => timestamp.ToString("HH", culture),
-            TokenomicsPeriod.Monthly => timestamp.Day.ToString(culture),
+            TokenomicsPeriod.Daily or TokenomicsPeriod.Last24Hours => timestamp.ToString("HH", culture),
+            TokenomicsPeriod.Monthly or TokenomicsPeriod.Last7Days => timestamp.Day.ToString(culture),
             _ => timestamp.ToString("yyyy-MM-dd", culture)
         };
         var outcomes = summaries.Where(fields => fields["RecordKind"] == "RequestOutcome")
@@ -300,13 +280,9 @@ public sealed class TokenomicsEventReplay : BackgroundService {
                 Outcomes: group.Count(),
                 Unknown: group.Count(entry => !HasUsage(entry.Fields)),
                 Priced: group.All(entry => HasUsage(entry.Fields) && prices.ContainsKey(Model(entry.Fields)))));
-        IEnumerable<DateTimeOffset> trendBuckets = period switch {
-            TokenomicsPeriod.Hourly => Enumerable.Range(0, 60).Select(index => windowStart!.Value.AddMinutes(index)),
-            TokenomicsPeriod.Daily => Enumerable.Range(0, 24).Select(index => windowStart!.Value.AddHours(index)),
-            TokenomicsPeriod.Monthly => Enumerable.Range(0, DateTime.DaysInMonth(anchor.Year, anchor.Month))
-                .Select(index => windowStart!.Value.AddDays(index)),
-            _ => trendByBucket.Keys.OrderBy(timestamp => timestamp)
-        };
+        IEnumerable<DateTimeOffset> trendBuckets = period is { } bucketPeriod
+            ? bucketPeriod.Buckets(anchor)
+            : trendByBucket.Keys.OrderBy(timestamp => timestamp);
         var orderedTrendBuckets = trendBuckets.ToArray();
         string TrendLabel(DateTimeOffset timestamp) => timestamp == DateTimeOffset.MinValue ? "Undated" : BucketLabel(timestamp);
         var unknownUsageCounts = orderedTrendBuckets
@@ -476,26 +452,22 @@ public sealed class TokenomicsEventReplay : BackgroundService {
                     Color: quotaPercent >= 75 ? "bar-red" : quotaPercent >= 50 ? "bar-orange" : "bar-green");
             }).ToImmutableArray()
             : [];
-        var periodLabel = period switch {
-            TokenomicsPeriod.Hourly => "Current UTC hour",
-            TokenomicsPeriod.Daily => "Today in UTC",
-            TokenomicsPeriod.Monthly => "Current UTC month",
-            _ => null
-        };
+        var periodLabel = period?.DisplayName();
         var snapshotLabel = _options.FileName is null
             ? periodLabel is null
                 ? FormattableString.Invariant($"Event Hub · {_received.Count:N0} summaries · latest {LiveRecordLimit:N0} retained")
-                : FormattableString.Invariant($"Event Hub · {summaries.Count:N0} summaries · {periodLabel.ToLowerInvariant()} · {_received.Count:N0} retained")
+                : FormattableString.Invariant($"Event Hub · {summaries.Count:N0} summaries · {periodLabel} · {_received.Count:N0} retained")
             : periodLabel is null
                 ? $"Local replay · {_position}/{_options.Events.Length} events" + (_position == _options.Events.Length ? " · EOF" : "")
-                : $"Local replay · {summaries.Count:N0} summaries · {periodLabel.ToLowerInvariant()}";
+                : $"Local replay · {summaries.Count:N0} summaries · {periodLabel}";
         var trendInterval = period switch {
             TokenomicsPeriod.Hourly => "per-minute",
-            TokenomicsPeriod.Daily => "hourly",
+            TokenomicsPeriod.Daily or TokenomicsPeriod.Last24Hours => "hourly",
             _ => "daily"
         };
         return new TokenomicsDashboardSnapshot {
             SnapshotLabel = snapshotLabel,
+            RangeEndUtc = period is null ? null : anchor,
             TimePeriods = [periodLabel ?? (_options.FileName is null ? "Retained events" : "Replay to date")],
             Tenants = summaries.Select(fields => Identity(fields, "Workload")).Distinct().Order(StringComparer.Ordinal).Prepend("All workloads").ToImmutableArray(),
             UserFilters = users.Select(user => user.Name).Distinct().Prepend("All users").ToImmutableArray(),
