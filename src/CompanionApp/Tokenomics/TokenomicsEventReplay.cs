@@ -205,9 +205,7 @@ public sealed class TokenomicsEventReplay : BackgroundService {
 
         string Identity(IReadOnlyDictionary<string, string> fields, string key) =>
             string.IsNullOrWhiteSpace(fields.GetValueOrDefault(key)) ? "(unknown)" : fields[key];
-        string Model(IReadOnlyDictionary<string, string> fields) =>
-            !string.IsNullOrWhiteSpace(fields.GetValueOrDefault("EffectiveModel")) ? fields["EffectiveModel"]
-                : !string.IsNullOrWhiteSpace(fields.GetValueOrDefault("Model")) ? fields["Model"] : Identity(fields, "RequestedModel");
+        string Model(IReadOnlyDictionary<string, string> fields) => TokenomicsModelResolver.Label(fields);
         bool HasUsage(IReadOnlyDictionary<string, string> fields) => TokenomicsReplayOptions.HasCompleteUsage(fields);
         string? Application(IReadOnlyDictionary<string, string> fields) =>
             Guid.TryParse(fields.GetValueOrDefault("ValidatedCallerAppId"), out var app) && app != Guid.Empty ? app.ToString("D") : null;
@@ -392,11 +390,10 @@ public sealed class TokenomicsEventReplay : BackgroundService {
         string[] colors = ["#287cf0", "#31c1df", "#48c58a", "#9652ef", "#ffa21b", "#9ba9c1"];
         string[] modelColors = ["model-blue", "model-cyan", "model-green", "model-purple", "model-orange", "model-gray"];
         string[] barColors = ["bar-blue", "bar-cyan", "bar-green", "bar-purple", "bar-orange", "bar-gray"];
-        var modelNames = summaries.SelectMany(fields => {
-            var names = new[] { "Model", "RequestedModel", "EffectiveModel", "ModelBefore", "ModelAfter" }
-                .Select(key => fields.GetValueOrDefault(key)).Where(name => !string.IsNullOrWhiteSpace(name)).Cast<string>().ToArray();
-            return names.Length == 0 ? new[] { "(unknown)" } : names;
-        }).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+        var modelNames = summaries.SelectMany(fields => new[] { "Model", "RequestedModel", "EffectiveModel", "ModelBefore", "ModelAfter" }
+            .Select(key => fields.GetValueOrDefault(key)).Where(name => !string.IsNullOrWhiteSpace(name)).Cast<string>()
+            .Append(Model(fields)))
+            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
         var start = 0.0;
         var stops = new List<string>();
         var models = modelNames.Select((name, index) => {

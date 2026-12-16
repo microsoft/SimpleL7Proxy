@@ -3,6 +3,7 @@ using System.Collections.Immutable;
 using System.Text.RegularExpressions;
 using CompanionApp.Components.Shared;
 using CompanionApp.Components.Shared.EventHub;
+using CompanionApp.Tokenomics;
 
 namespace CompanionApp.Observability;
 
@@ -72,6 +73,14 @@ public sealed class ObservabilityRequestProjection
         return Guid.TryParse(value, out var caller) && caller != Guid.Empty ? caller.ToString("D") : null;
     }
 
+    /// <summary>Returns the proxy's route label for a request, used to name requests that record no model.</summary>
+    internal static string? ResolveRoute(MultiRequestStatusItem item)
+    {
+        return FirstPhaseValue(item.Phases, "MatchedRoute")
+            ?? ExtractHeaderValue(item.RequestHeadersText, "MatchedRoute")
+            ?? ExtractHeaderValue(item.ResponseHeadersText, "MatchedRoute");
+    }
+
     private IReadOnlyList<ApplicationCount> BuildApplicationCounts(bool success) => AnalyticsRequests
         .Where(item => item.EventType is "S7P-ProxyRequest" or "S7P-ProxyRequestExpired")
         .Where(item => (item.StatusCode is >= 200 and < 400) == success)
@@ -103,7 +112,7 @@ public sealed class ObservabilityRequestProjection
 
         static string NormalizeModel(string? model)
         {
-            return string.IsNullOrWhiteSpace(model) ? "(unknown model)" : model.Trim();
+            return string.IsNullOrWhiteSpace(model) ? TokenomicsModelResolver.NoModel : model.Trim();
         }
 
         static string NormalizePriority(string? priority)
@@ -206,7 +215,7 @@ public sealed class ObservabilityRequestProjection
                 }
             }
 
-            return NormalizeModel(null);
+            return TokenomicsModelResolver.NoModelLabel(ResolveRoute(item));
         }
 
         string ResolveBackendLabel(MultiRequestStatusItem item, string? fallbackLabel)

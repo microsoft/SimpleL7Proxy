@@ -1141,6 +1141,60 @@ public sealed class TokenomicsReplayTests {
         Assert.IsFalse(store.GetSnapshot().Users.IsEmpty);
     }
 
+    [TestMethod]
+    public async Task ModelLabels_UseOneResolverAndNameModelLessOutcomesByRoute() {
+        const string noModel = "(no model) · Path_contoso";
+        var (store, replay) = await ReplayAsync([
+            Edited(Event("no-model", "RequestOutcome"), fields => {
+                fields.Remove("RequestedModel");
+                fields.Remove("EffectiveModel");
+                fields["MatchedRoute"] = "Path_contoso";
+            }),
+            Edited(Event("model-field", "RequestOutcome", model: "requested-b"), fields => fields["Model"] = "model-b"),
+            Edited(Event("decision", "PolicyDecision", action: "Reject", model: "requested-c"), fields => {
+                fields["ModelBefore"] = "before-c";
+                fields["ModelAfter"] = "after-c";
+            })
+        ]);
+        using (store)
+        using (replay) {
+            var snapshot = store.GetSnapshot();
+            Assert.AreEqual("120", snapshot.Models.Single(model => model.Name == noModel).Tokens);
+            Assert.AreEqual("120", snapshot.Models.Single(model => model.Name == "model-b").Tokens, "Model wins over RequestedModel.");
+            Assert.AreEqual("0", snapshot.Models.Single(model => model.Name == "requested-b").Tokens);
+            Assert.IsFalse(snapshot.Models.Any(model => model.Name == "(unknown)"));
+            Assert.IsTrue(snapshot.ModelFilters.Contains(noModel));
+            Assert.AreEqual("after-c", snapshot.AtRiskRequests.Single().Model, "Decisions resolve ModelAfter first.");
+            var filtered = store.GetSnapshot(TokenomicsPeriod.Monthly, modelFilter: noModel);
+            Assert.AreEqual("no-model", filtered.RoutingEvents.Select(fields => fields["MID"]).Distinct().Single());
+        }
+        Assert.AreEqual("(no model)", TokenomicsModelResolver.Label(new Dictionary<string, string>()));
+        Assert.AreEqual("after", TokenomicsModelResolver.Label(new Dictionary<string, string> {
+            ["RecordKind"] = "PolicyDecision", ["ModelBefore"] = "before", ["ModelAfter"] = "after", ["EffectiveModel"] = "effective"
+        }));
+        Assert.AreEqual("effective", TokenomicsModelResolver.Label(new Dictionary<string, string> {
+            ["RecordKind"] = "RequestOutcome", ["EffectiveModel"] = "effective", ["Model"] = "model", ["RequestedModel"] = "requested"
+        }));
+    }
+
+    private async Task<(TokenomicsDashboardStore Store, TokenomicsEventReplay Replay)> ReplayAsync(IEnumerable<string> records) {
+        var store = new TokenomicsDashboardStore();
+        var clock = new ReplayClock();
+        var replay = new TokenomicsEventReplay(TokenomicsReplayOptions.Parse(["--run", "events", WriteFile(string.Join("\n", records))]),
+            store, NullLogger<TokenomicsEventReplay>.Instance, clock);
+        await replay.StartAsync(CancellationToken.None);
+        await WaitUntil(() => clock.HasTimer);
+        clock.AdvanceSecond();
+        await replay.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(5));
+        return (store, replay);
+    }
+
+    private static string Edited(string record, Action<Dictionary<string, string>> edit) {
+        var fields = JsonSerializer.Deserialize<Dictionary<string, string>>(record)!;
+        edit(fields);
+        return JsonSerializer.Serialize(fields);
+    }
+
     private string WriteFile(string content) {
         var file = Path.Combine(_directory, $"{Guid.NewGuid():N}.ndjson");
         File.WriteAllText(file, content);

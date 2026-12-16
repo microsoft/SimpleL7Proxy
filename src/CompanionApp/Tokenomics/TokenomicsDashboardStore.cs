@@ -255,7 +255,8 @@ public sealed class TokenomicsDashboardStore : IDisposable {
                     fields.GetValueOrDefault("RequestedModel") == modelFilter
                     || fields.GetValueOrDefault("ModelBefore") == modelFilter
                     || fields.GetValueOrDefault("ModelAfter") == modelFilter
-                    || fields.GetValueOrDefault("EffectiveModel") == modelFilter)))
+                    || fields.GetValueOrDefault("EffectiveModel") == modelFilter
+                    || TokenomicsModelResolver.Label(fields) == modelFilter)))
             .Select(group => group.Key).ToHashSet(StringComparer.Ordinal);
 
         // Create filtered snapshot by replacing the filtered collections
@@ -268,7 +269,8 @@ public sealed class TokenomicsDashboardStore : IDisposable {
                 (tenantFilter == null || fields.GetValueOrDefault("Workload") == tenantFilter)
                 && (userFilter == null || fields.GetValueOrDefault("UserId") == userFilter)
                 && (modelFilter == null || new[] { "RequestedModel", "ModelBefore", "ModelAfter" }
-                    .Any(key => fields.GetValueOrDefault(key) == modelFilter))).ToImmutableArray()
+                    .Any(key => fields.GetValueOrDefault(key) == modelFilter)
+                    || TokenomicsModelResolver.Label(fields) == modelFilter)).ToImmutableArray()
         };
     }
 

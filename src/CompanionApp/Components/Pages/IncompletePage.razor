@@ -147,7 +147,10 @@
     {
         var model = ExtractHeaderValue(item.RequestHeadersText, "Model")
             ?? ExtractHeaderValue(item.ResponseHeadersText, "Model");
-        return string.IsNullOrWhiteSpace(model) ? "(unknown)" : model.Trim();
+        return string.IsNullOrWhiteSpace(model)
+            ? CompanionApp.Tokenomics.TokenomicsModelResolver.NoModelLabel(
+                CompanionApp.Observability.ObservabilityRequestProjection.ResolveRoute(item))
+            : model.Trim();
     }
 
     private static string? ExtractHeaderValue(string? headers, string headerName)

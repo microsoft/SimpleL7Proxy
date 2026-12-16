@@ -179,6 +179,17 @@ public sealed class ObservabilityProjectionTests {
     }
 
     [TestMethod]
+    public void Endpoints_NameModelLessRequestsByMatchedRoute() {
+        var request = Request(1, "", "", 200, "/chat") with {
+            RequestHeadersText = "S7P-ID: mid-1\nMatchedRoute: Path_contoso",
+            ResponseHeadersText = "Attempt-1-backendLog: Using PRIMARY URL: https://primary.example/api",
+        };
+        var tile = ObservabilityProjectionCache.For(CreatePublication(request))
+            .GetRequests("all", "All envs", "All users", "All models").EndpointTiles.Single();
+        Assert.AreEqual("(no model) · Path_contoso", tile.Path);
+    }
+
+    [TestMethod]
     public void Endpoints_AllDuplicateLogsDoNotReenterLabelFallbackAndDoubleCount() {
         const string log = "Using PRIMARY URL: https://primary.example/api";
         var attempt = Request(1, "alice", "model-one", 200, "/chat") with {
