@@ -19,6 +19,7 @@ public class RequestTransformer {
     public class ModelParseResult
     {
         public string? SourceModel { get; set; }
+        internal bool ModelAbsent { get; set; }
         public int WordCount { get; set; }
         public ReadOnlyMemory<byte> OriginalBodyBytes { get; set; }
 
@@ -36,7 +37,9 @@ public class RequestTransformer {
     /// <summary>
     /// Extracts the model and word count without collecting rewrite metadata.
     /// </summary>
-    public static ModelParseResult ParseModel(ReadOnlyMemory<byte> bodyBytes)
+    public static ModelParseResult ParseModel(ReadOnlyMemory<byte> bodyBytes) => ParseModel(bodyBytes, verifyAbsence: false);
+
+    internal static ModelParseResult ParseModel(ReadOnlyMemory<byte> bodyBytes, bool verifyAbsence)
     {
         var result = new ModelParseResult
         {
@@ -52,9 +55,14 @@ public class RequestTransformer {
                 return result;
 
             int wordCount = 0;
+            // Only the response-estimate path needs proof of an unambiguous object. Bound its key tracking.
+            HashSet<string>? keys = verifyAbsence ? new(StringComparer.OrdinalIgnoreCase) { "model" } : null;
             while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
             {
                 bool isModel = reader.ValueTextEquals("model"u8);
+                if (keys != null && (isModel || keys.Count > 128 || reader.ValueSpan.Length > 128 ||
+                    !keys.Add(reader.GetString()!)))
+                    keys = null;
                 reader.Read();
                 if (reader.TokenType == JsonTokenType.String)
                 {
@@ -65,10 +73,10 @@ public class RequestTransformer {
                 }
                 reader.Skip();
             }
-            reader.Read();
+            result.ModelAbsent = reader.TokenType == JsonTokenType.EndObject && !reader.Read() && keys != null;
             result.WordCount = wordCount;
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException || verifyAbsence && ex is InvalidOperationException)
         {
             result.SourceModel = null;
         }

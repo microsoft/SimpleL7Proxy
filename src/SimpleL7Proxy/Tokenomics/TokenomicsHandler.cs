@@ -156,7 +156,7 @@ public sealed class TokenomicsHandler : IConfigChangeSubscriber
             policyAction: action,
             requestedModel: data.EffectiveModel,
             modelBefore: data.OriginalModel,
-            priorityBefore: data.Priority);
+            priorityBefore: data.Priority) { Method = data.Method };
 
         try
         {

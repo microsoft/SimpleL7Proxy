@@ -306,3 +306,4 @@
 - On Windows, fixtures without protected routing hit `ProxyWorker`'s `new Uri(modifiedPath)` with a relative path and return 412 (`CircuitBreaker_RetryAfter`/`MultipleHosts`). That is upstream baseline behavior; classify listener failures against an unchanged-source control that has the same seam, not by test name.
 - In C#, a lambda parameter named `_` captures `out _` inside the lambda body (CS1503: cannot convert to `out JsonElement`). Rename the parameter.
 - Prove a negative-path integration test is live with a temporary mutation (for example, disable the caller binding), record the failing output, then revert before committing.
+- For event attribution, `TokenValidationResult.Claims` can drop an empty `scp` array or flatten a single item. Check original claim types on the validated `JsonWebToken` before selecting an alias source; a malformed scope must never fall back to an app assertion.

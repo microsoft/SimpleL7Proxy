@@ -1650,6 +1650,7 @@ public class ProxyWorker : IConfigChangeSubscriber
                 finally
                 {
                     // Settlement must see the original processor fields, not the reporting projection.
+                    request.EventData.ExportResponseModel = usageObserver?.ResponseModel;
                     if (!_options.TokenomicsEnable && _options.ObserveRequestMetadata &&
                         processor is TokenomicsProcessor tokenomics &&
                         tokenomics.GetObservedAnthropicUsage(request.ObservedModel) is { } messages)
@@ -1708,7 +1709,7 @@ public class ProxyWorker : IConfigChangeSubscriber
         !request.IsBackgroundCheck && (int)response.StatusCode is >= 200 and <= 299 &&
         string.Equals(processorName, StreamProcessorFactory.DEFAULT_PROCESSOR, StringComparison.OrdinalIgnoreCase) &&
         string.Equals(resolvedProcessor, StreamProcessorFactory.DEFAULT_PROCESSOR, StringComparison.Ordinal)
-            ? PassThroughUsageObserver.Create(response.Content?.Headers)
+            ? PassThroughUsageObserver.Create(response.Content?.Headers, request.RequestModelAbsent)
             : null;
 
     private async Task HandleBackgroundCheckResultAsync(

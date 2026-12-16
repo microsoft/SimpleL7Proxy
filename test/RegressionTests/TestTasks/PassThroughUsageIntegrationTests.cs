@@ -6,7 +6,7 @@ namespace SimpleL7Proxy.Test;
 
 public sealed partial class PolicyScenarioIntegrationTests {
     private const string PassThroughResponsesJson =
-        "{\"id\":\"resp_fixture\",\"object\":\"response\",\"instructions\":\"{0}\"," +
+        "{\"id\":\"resp_fixture\",\"object\":\"response\",\"model\":\"wire-model-v1\",\"instructions\":\"{0}\"," +
         "\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"private-response-sentinel\"}]}]," +
         "\"usage\":{\"input_tokens\":11,\"input_tokens_details\":{\"cached_tokens\":3,\"cache_write_tokens\":2}," +
         "\"output_tokens\":4,\"output_tokens_details\":{\"reasoning_tokens\":1},\"total_tokens\":15}}\n";
@@ -14,6 +14,9 @@ public sealed partial class PolicyScenarioIntegrationTests {
     [TestMethod]
     [DataRow("json-off", DisplayName = "option off: large JSON stays unobserved")]
     [DataRow("json", DisplayName = "large JSON without a model label")]
+    [DataRow("json-mapped", DisplayName = "large JSON with mapped response-only model")]
+    [DataRow("json-request", DisplayName = "unlisted request model blocks response estimate")]
+    [DataRow("sse-mapped", DisplayName = "terminal Responses event with mapped response-only model")]
     [DataRow("json-input-only", DisplayName = "partial usage")]
     [DataRow("json-zero-output", DisplayName = "measured zero")]
     [DataRow("text", DisplayName = "non-JSON content type")]
@@ -32,7 +35,10 @@ public sealed partial class PolicyScenarioIntegrationTests {
     public async Task PassThroughUsage_ObservesDefaultProcessorResponsesWithoutChangingThem(string scenario) {
         var instructions = string.Concat(Enumerable.Repeat("private-response-sentinel \\\"quoted\\\" \\u00e9 ", 64 * 1024));
         var (extension, endpoint, processor, requestModel, body) = scenario switch {
-            "json-off" or "json" => (".json", "file", null, null, PassThroughResponsesJson.Replace("{0}", instructions, StringComparison.Ordinal)),
+            "json-off" or "json" or "json-mapped" or "json-request" => (".json", "file", null,
+                scenario == "json-request" ? "unlisted" : null, PassThroughResponsesJson.Replace("{0}", instructions, StringComparison.Ordinal)),
+            "sse-mapped" => (".txt", "file-stream", "Inline", null,
+                "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"wire-model-v1\",\"usage\":{\"input_tokens\":11,\"output_tokens\":4}}}\n\n"),
             "json-input-only" => (".json", "file", null, null, "{\"output\":[],\"usage\":{\"input_tokens\":11}}\n"),
             "json-zero-output" => (".json", "file", null, null, "{\"output\":[],\"usage\":{\"input_tokens\":11,\"output_tokens\":0}}\n"),
             "text" => (".txt", "file", null, null, PassThroughResponsesJson.Replace("{0}", "private-response-sentinel", StringComparison.Ordinal)),
@@ -76,7 +82,8 @@ public sealed partial class PolicyScenarioIntegrationTests {
             _ => throw new ArgumentOutOfRangeException(nameof(scenario))
         };
         (int Input, int Output, int Cached, int Total)? expected = scenario switch {
-            "json" => (11, 4, 3, 15),
+            "json" or "json-mapped" or "json-request" => (11, 4, 3, 15),
+            "sse-mapped" => (11, 4, 0, 15),
             "json-zero-output" => (11, 0, 0, 11),
             "sse-anthropic" or "explicit-message-json" or "explicit-message-sse" => (40, 15, 10, 55),
             "explicit-message-zero" => (7, 0, 0, 7),
@@ -95,6 +102,8 @@ public sealed partial class PolicyScenarioIntegrationTests {
                 ["ObserveRequestMetadata"] = "true",
                 ["ObservePassThroughUsage"] = scenario == "json-off" || processor == "Tokenomics" ? "false" : "true",
                 ["EventModelLabels"] = "gpt-4o",
+                ["ObservePassThroughModel"] = scenario == "json" ? "false" : "true",
+                ["EventResponseModelMap"] = "wire-model-v1=gpt-4o",
                 ["LogToEvents"] = "backend,proxy,tokenomics,exception",
                 ["Path_observe"] = "prefix=/observe;hosts=Host_retry_after;stripprefix=true",
                 ["Path_bound"] = "prefix=/unused-bound;hosts=Host_retry_after;callers=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -125,6 +134,11 @@ public sealed partial class PolicyScenarioIntegrationTests {
                 var summary = events.Single(item => GetProperty(item, "Type") == "S7P-Tokenomics");
                 var proxyRequest = events.Single(item => GetProperty(item, "Type") == "S7P-ProxyRequest");
 
+                var estimate = scenario is "json-mapped" or "sse-mapped" ? "gpt-4o" : null;
+                Assert.AreEqual(estimate, GetProperty(summary, "ResponseModel"));
+                Assert.AreEqual(estimate, GetProperty(proxyRequest, "ResponseModel"));
+                Assert.IsFalse(log.Contains("wire-model-v1"));
+                Assert.AreEqual(estimate is null ? 0 : 2, events.Count(e => e.TryGetProperty("ResponseModel", out _)));
                 Assert.AreEqual(requestModel == "gpt-4o" ? "gpt-4o" : null, GetProperty(summary, "Model"));
                 Assert.AreEqual(expected is null ? "false" : "true", GetProperty(summary, "UsageAvailable"));
                 Assert.AreEqual(expected?.Input.ToString(), GetProperty(summary, "InputTokens"));

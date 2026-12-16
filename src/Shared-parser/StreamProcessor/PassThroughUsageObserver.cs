@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Globalization;
 using System.Net.Http.Headers;
 using System.Text;
+using System.Text.Json;
 using SharedParser.Tokenomics.LLM.Models;
 using SharedParser.Tokenomics.LLM.Usage;
 
@@ -10,7 +11,7 @@ namespace SimpleL7Proxy.StreamProcessor;
 /// <summary>
 /// Observes provider usage counts in a pass-through response without changing, delaying, or buffering its bytes.
 /// Each chunk is written to the destination before it is scanned, and the scanner keeps a fixed amount of state
-/// regardless of body size: it retains no response content, only short values found under usage objects.
+/// regardless of body size: it retains usage metadata and, only on request, a bounded envelope model label.
 /// </summary>
 /// <remarks>
 /// A JSON body reports usage only when its whole top-level value is well formed. An event stream reports usage
@@ -29,7 +30,13 @@ public sealed class PassThroughUsageObserver
     private static readonly UsageProvider[] Providers = Enum.GetValues<UsageProvider>();
 
     private readonly bool _serverSentEvents;
-    private readonly JsonUsageScanner _scanner = new();
+    private readonly JsonUsageScanner _scanner;
+    private readonly bool _observeModel;
+    private string? _streamModel;
+    private ModelLocation _streamModelLocation;
+    private bool _chatModelPending;
+    private bool _modelConfirmed;
+    private bool _modelInvalid;
     private readonly Dictionary<string, string> _streamUsage = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _chunkUsage = new(StringComparer.OrdinalIgnoreCase);
     private readonly byte[] _payloadHead = new byte[6];
@@ -43,10 +50,14 @@ public sealed class PassThroughUsageObserver
     private bool _completed;
     private bool _failed;
 
-    private PassThroughUsageObserver(bool serverSentEvents)
+    private PassThroughUsageObserver(bool serverSentEvents, bool observeModel)
     {
         _serverSentEvents = serverSentEvents;
+        _observeModel = observeModel;
+        _scanner = new JsonUsageScanner(observeModel, serverSentEvents);
     }
+
+    private enum ModelLocation : byte { None, Root, Response, Message }
 
     private enum SseLine : byte
     {
@@ -62,11 +73,23 @@ public sealed class PassThroughUsageObserver
     /// <summary>Gets whether the observed response is an event stream rather than a single JSON value.</summary>
     public bool IsServerSentEvents => _serverSentEvents;
 
+    /// <summary>Untrusted envelope spelling, available only after a complete copy. Map it before export.</summary>
+    public string? ResponseModel {
+        get {
+            if (!_completed || _failed || _modelInvalid || _scanner.ModelInvalid) return null;
+            if (!_serverSentEvents) return _scanner.Model;
+            return _finalUsage && _modelConfirmed ? _streamModel : null;
+        }
+    }
+
     /// <summary>
     /// Creates an observer for an unencoded JSON or event-stream response, or returns <see langword="null"/> for any
     /// other content so that it is never observed.
     /// </summary>
-    public static PassThroughUsageObserver? Create(HttpContentHeaders? headers)
+    public static PassThroughUsageObserver? Create(HttpContentHeaders? headers) => Create(headers, observeModel: false);
+
+    /// <summary>Optionally observes the envelope model alongside usage without changing usage normalization.</summary>
+    public static PassThroughUsageObserver? Create(HttpContentHeaders? headers, bool observeModel)
     {
         if (headers is null || headers.ContentEncoding.Count > 0)
         {
@@ -76,12 +99,12 @@ public sealed class PassThroughUsageObserver
         var mediaType = headers.ContentType?.MediaType;
         if (string.Equals(mediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase))
         {
-            return new PassThroughUsageObserver(serverSentEvents: true);
+            return new PassThroughUsageObserver(serverSentEvents: true, observeModel);
         }
 
         return string.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase) ||
             mediaType?.EndsWith("+json", StringComparison.OrdinalIgnoreCase) == true
-            ? new PassThroughUsageObserver(serverSentEvents: false)
+            ? new PassThroughUsageObserver(serverSentEvents: false, observeModel)
             : null;
     }
 
@@ -373,6 +396,7 @@ public sealed class PassThroughUsageObserver
 
             if (_payloadSignificantBytes == _payloadHead.Length && _payloadHead.AsSpan().SequenceEqual("[DONE]"u8))
             {
+                if (_chatModelPending) _modelConfirmed = true;
                 AcceptChunkUsage();
             }
             else if (_scanner.IsDone)
@@ -394,6 +418,7 @@ public sealed class PassThroughUsageObserver
 
     private void ApplyEvent()
     {
+        if (_observeModel) ObserveEventModel();
         switch (_scanner.RootType)
         {
             case "message_start":
@@ -421,6 +446,36 @@ public sealed class PassThroughUsageObserver
                         _failed = true;
                     }
                 }
+                break;
+        }
+    }
+
+    private void ObserveEventModel() {
+        var messageStop = _streamModelLocation == ModelLocation.Message && _scanner.RootType == "message_stop";
+        if (_scanner.ModelInvalid || (_modelConfirmed && !messageStop)) {
+            _modelInvalid = true;
+            return;
+        }
+
+        // A provisional spelling may disqualify a conflicting final record, but cannot authorize an estimate.
+        if (_scanner.Model is { } model) {
+            if ((_streamModel != null && (_streamModel != model || _streamModelLocation != _scanner.Location)) ||
+                (_scanner.Location == ModelLocation.Message && _scanner.RootType != "message_start"))
+                _modelInvalid = true;
+            _streamModel = model;
+            _streamModelLocation = _scanner.Location;
+        }
+        _chatModelPending = false;
+        switch (_scanner.RootType) {
+            case "message_delta":
+                _modelConfirmed = _streamModelLocation == ModelLocation.Message && _scanner.Fields.ContainsKey("usage.output_tokens");
+                break;
+            case "response.completed":
+                _modelConfirmed = _scanner.Location == ModelLocation.Response && _scanner.Fields.ContainsKey("response.usage.output_tokens");
+                break;
+            case null when _scanner.Fields.Count != 0:
+                _chatModelPending = _scanner.Location == ModelLocation.Root &&
+                    (_scanner.Fields.ContainsKey("usage.completion_tokens") || _scanner.Fields.ContainsKey("usage.output_tokens"));
                 break;
         }
     }
@@ -490,10 +545,10 @@ public sealed class PassThroughUsageObserver
     }
 
     /// <summary>
-    /// Structural JSON scanner that records scalar values under usage objects and the root <c>type</c> string.
+    /// Structural JSON scanner for usage scalars, the root <c>type</c> and optional envelope model and status.
     /// Strings outside those positions are skipped without being copied.
     /// </summary>
-    private sealed class JsonUsageScanner
+    private sealed class JsonUsageScanner(bool observeModel, bool serverSentEvents)
     {
         private static readonly byte[] TrueLiteral = "true"u8.ToArray();
         private static readonly byte[] FalseLiteral = "false"u8.ToArray();
@@ -504,7 +559,7 @@ public sealed class PassThroughUsageObserver
         private readonly bool[] _objects = new bool[MaxDepth];
         private readonly bool[] _usageContainers = new bool[MaxDepth];
         private readonly byte[] _key = new byte[MaxNameBytes];
-        private readonly byte[] _value = new byte[MaxValueBytes];
+        private readonly byte[] _value = new byte[observeModel ? MaxNameBytes : MaxValueBytes];
         private byte[] _literal = TrueLiteral;
         private JsonState _state;
         private int _depth;
@@ -519,6 +574,10 @@ public sealed class PassThroughUsageObserver
         private bool _escaped;
         private bool _captureUsage;
         private bool _captureType;
+        private bool _captureModel;
+        private bool _captureStatus;
+        private bool _sawEnvelope;
+        private bool _sawUsage;
 
         private enum JsonState : byte
         {
@@ -540,6 +599,9 @@ public sealed class PassThroughUsageObserver
         public Dictionary<string, string> Fields { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public string? RootType { get; private set; }
+        public string? Model { get; private set; }
+        public ModelLocation Location { get; private set; }
+        public bool ModelInvalid { get; private set; }
 
         public bool IsDone => _state == JsonState.Done;
 
@@ -553,6 +615,9 @@ public sealed class PassThroughUsageObserver
             _depth = _pathLength = _usageDepth = _keyLength = _valueLength = _literalIndex = _unicodeDigits = 0;
             _keyOpaque = _valueInvalid = _escaped = _captureUsage = _captureType = false;
             RootType = null;
+            Model = null;
+            Location = ModelLocation.None;
+            ModelInvalid = _captureModel = _captureStatus = _sawEnvelope = _sawUsage = false;
             Fields.Clear();
         }
 
@@ -631,6 +696,7 @@ public sealed class PassThroughUsageObserver
                     }
                     else
                     {
+                        if (observeModel && _captureType) ModelInvalid = true;
                         _valueInvalid = true;
                     }
                     continue;
@@ -712,11 +778,20 @@ public sealed class PassThroughUsageObserver
                 case JsonState.InNumber:
                     if (value is (>= (byte)'0' and <= (byte)'9') or (byte)'-' or (byte)'+' or (byte)'.' or (byte)'e' or (byte)'E')
                     {
-                        if (_captureUsage)
+                        if (_captureUsage || observeModel)
                         {
                             AppendByte(value);
                         }
                         return true;
+                    }
+                    if (observeModel && !ModelInvalid) {
+                        // The usage scanner tolerates malformed numbers; estimates require a well-formed envelope.
+                        try {
+                            var number = new Utf8JsonReader(_value.AsSpan(0, _valueLength));
+                            ModelInvalid = _valueInvalid || !number.Read() || number.TokenType != JsonTokenType.Number || number.Read();
+                        } catch (JsonException) {
+                            ModelInvalid = true;
+                        }
                     }
                     if (_captureUsage)
                     {
@@ -750,9 +825,37 @@ public sealed class PassThroughUsageObserver
             }
         }
 
+        private void BeginModelValue(byte value) {
+            var path = _path.AsSpan(0, _pathLength);
+            var location = _depth == 1 ? ModelLocation.Root :
+                path.SequenceEqual("response"u8) ? ModelLocation.Response :
+                path.SequenceEqual("message"u8) ? ModelLocation.Message : ModelLocation.None;
+            if (location == ModelLocation.None) return;
+            var key = _key.AsSpan(0, _keyLength);
+            if (_keyOpaque || key.SequenceEqual("error"u8) && value != (byte)'n') {
+                ModelInvalid = true;
+            } else if (serverSentEvents && _depth == 1 && (key.SequenceEqual("response"u8) || key.SequenceEqual("message"u8))) {
+                if (_sawEnvelope) ModelInvalid = true;
+                _sawEnvelope = true;
+            } else if (key.SequenceEqual("usage"u8)) {
+                if (_sawUsage) ModelInvalid = true;
+                _sawUsage = true;
+            } else if (_depth == 1 && key.SequenceEqual("type"u8)) {
+                if (RootType != null || value != (byte)'"') ModelInvalid = true;
+            } else if (key.SequenceEqual("status"u8)) {
+                _captureStatus = value == (byte)'"';
+            } else if (key.SequenceEqual("model"u8)) {
+                if (Location != ModelLocation.None || value != (byte)'"') ModelInvalid = true;
+                Location = location;
+                _captureModel = !ModelInvalid;
+            }
+        }
+
         private bool BeginValue(byte value)
         {
             var named = _depth > 0 && _objects[_depth - 1];
+            if (observeModel && named && (_depth == 1 || serverSentEvents && _depth == 2))
+                BeginModelValue(value);
             if (value is (byte)'{' or (byte)'[')
             {
                 return Push(value == (byte)'{', named);
@@ -779,7 +882,7 @@ public sealed class PassThroughUsageObserver
 
                 case (byte)'-':
                 case >= (byte)'0' and <= (byte)'9':
-                    if (_captureUsage)
+                    if (_captureUsage || observeModel)
                     {
                         AppendByte(value);
                     }
@@ -886,9 +989,9 @@ public sealed class PassThroughUsageObserver
                 text.CopyTo(_key.AsSpan(_keyLength));
                 _keyLength += text.Length;
             }
-            else if ((_captureUsage || _captureType) && !_valueInvalid)
+            else if ((_captureUsage || _captureType || _captureModel || _captureStatus) && !_valueInvalid)
             {
-                if (_valueLength + text.Length > MaxValueBytes)
+                if (_valueLength + text.Length > (_captureModel ? MaxNameBytes : MaxValueBytes))
                 {
                     _valueInvalid = true;
                     return;
@@ -924,6 +1027,17 @@ public sealed class PassThroughUsageObserver
             {
                 // An unreadable type is still a typed event, never an untyped chunk.
                 RootType = _valueInvalid ? "~" : Encoding.UTF8.GetString(_value, 0, _valueLength);
+                if (observeModel && RootType is "error" or "response.failed" or "response.incomplete" or "response.cancelled")
+                    ModelInvalid = true;
+            }
+            if (_captureStatus) {
+                var status = _value.AsSpan(0, _valueLength);
+                if (_valueInvalid || status.SequenceEqual("failed"u8) || status.SequenceEqual("incomplete"u8) ||
+                    status.SequenceEqual("cancelled"u8) || status.SequenceEqual("error"u8)) ModelInvalid = true;
+            }
+            if (_captureModel) {
+                if (_valueInvalid || _valueLength == 0) ModelInvalid = true;
+                else Model = Encoding.UTF8.GetString(_value, 0, _valueLength);
             }
             if (_captureUsage)
             {
@@ -936,6 +1050,7 @@ public sealed class PassThroughUsageObserver
         {
             _captureUsage = false;
             _captureType = false;
+            _captureModel = _captureStatus = false;
             if (_state != JsonState.Failed)
             {
                 _state = _depth == 0 ? JsonState.Done : JsonState.CommaOrEnd;

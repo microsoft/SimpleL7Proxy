@@ -248,6 +248,7 @@ public class RequestData : IDisposable, IAsyncDisposable
     public string MID { get; set; } = "";
     // Null means no validated bearer. Empty means the signed token has no usable application ID.
     internal Guid? ValidatedCallerAppId { get; set; }
+    internal bool IsAppOnly { get; set; }
     public string ParentId { get; set; } = "";
     public string Path { get; set; }
     public bool Requeued { get; set; } = false;
@@ -263,7 +264,7 @@ public class RequestData : IDisposable, IAsyncDisposable
             field = value;
             if (value is not null) {
                 value.ExportCaller = EventData.ExportCaller;
-                value.ExportSubject = EventData.ExportSubject;
+                value.ExportAttribution = EventData.ExportAttribution;
                 value.ExportRoute = EventData.ExportRoute;
             }
         }
@@ -272,12 +273,18 @@ public class RequestData : IDisposable, IAsyncDisposable
     public string EffectiveModel { get; set; } = "";
     // Observation must never become routing or model-transformation state.
     internal string ObservedModel { get; set; } = "";
+    internal bool RequestModelAbsent { get; private set; }
 
     internal void ObserveMetadata(ProxyConfig options, ReadOnlyMemory<byte> body)
     {
         if (options.TokenomicsEnable || !options.ObserveRequestMetadata) return;
-        ObservedModel = RequestTransformer.ParseModel(body).SourceModel ?? "";
+        var parsed = RequestTransformer.ParseModel(body, options.ObservePassThroughUsage && options.ObservePassThroughModel &&
+            !string.IsNullOrEmpty(options.EventResponseModelMap));
+        ObservedModel = parsed.SourceModel ?? "";
+        RequestModelAbsent = parsed.ModelAbsent;
+        EventData.ExportResponseModel = null;
         TokenomicsSummary ??= new TokenomicsSummaryEvent { Type = EventType.Tokenomics, MID = MID, Method = Method };
+        TokenomicsSummary.ExportResponseModel = null;
         if (ObservedModel.Length > 0) TokenomicsSummary["Model"] = ObservedModel;
         else TokenomicsSummary.TryRemove("Model", out _);
     }
@@ -377,9 +384,13 @@ public class RequestData : IDisposable, IAsyncDisposable
     public void Populate(string id, Guid guid, string mid, string path, string method, DateTime enqueueTime, Dictionary<string, string> headers)
     {
         ValidatedCallerAppId = null;
+        IsAppOnly = false;
+        RequestModelAbsent = false;
         Admission = null;
         EventData.ExportCaller = null;
         EventData.ExportSubject = null;
+        EventData.ExportAttribution = default;
+        EventData.ExportResponseModel = null;
         EventData.ExportRoute = null;
         DebugStream = false;
         Path = path;

@@ -449,6 +449,7 @@ public partial class ProxyRequestHandler
                         {
                             incomingRequest.TokenomicsSummary.TryRemove("EffectiveModel", out _);
                             incomingRequest.TokenomicsSummary.TryRemove("Cost", out _);
+                            incomingRequest.TokenomicsSummary.ExportResponseModel = incomingRequest.EventData.ExportResponseModel;
                         }
                     }
 
@@ -752,7 +753,7 @@ public partial class ProxyRequestHandler
                         s_finallyBlockErrorEvent.Status = HttpStatusCode.InternalServerError;
                         s_finallyBlockErrorEvent.MID = eventData.MID;
                         s_finallyBlockErrorEvent.ExportCaller = eventData.ExportCaller;
-                        s_finallyBlockErrorEvent.ExportSubject = eventData.ExportSubject;
+                        s_finallyBlockErrorEvent.ExportAttribution = eventData.ExportAttribution;
                         s_finallyBlockErrorEvent.ExportRoute = eventData.ExportRoute;
                         s_finallyBlockErrorEvent.ParentId = eventData.ParentId;
                         s_finallyBlockErrorEvent.Method = eventData.Method;

@@ -606,6 +606,7 @@ public class Server : BackgroundService, IConfigChangeSubscriber
                                     rd.Headers.Remove(header);
                                 }
                                 rd.ApplyDebugPolicy(_options.DebugCallerAppIds);
+                                ProxyEvent.ExportPolicy.ApplyAttribution(rd);
 
                                 // Normalize path once: ensure non-empty and starts with '/'
                                 if (string.IsNullOrEmpty(rd.Path))
@@ -1009,8 +1010,10 @@ public class Server : BackgroundService, IConfigChangeSubscriber
     {
         var appid = string.Empty;
         request.ValidatedCallerAppId = null;
+        request.IsAppOnly = false;
         request.EventData.ExportCaller = null;
         request.EventData.ExportSubject = null;
+        request.EventData.ExportAttribution = default;
 
         if (string.IsNullOrWhiteSpace(token))
         {
@@ -1060,8 +1063,17 @@ public class Server : BackgroundService, IConfigChangeSubscriber
             if (request.ValidatedCallerAppId != Guid.Empty) {
                 request.EventData["ValidatedCallerAppId"] = request.ValidatedCallerAppId.Value.ToString("D");
                 request.EventData.ExportCaller = request.ValidatedCallerAppId;
-                if (Guid.TryParseExact(claimMap.GetValueOrDefault("oid"), "D", out var subject))
-                    request.EventData.ExportSubject = subject;
+                // Claims projection flattens arrays and can drop an empty scope. Inspect the validated payload instead.
+                if (result.SecurityToken is JsonWebToken jwt) {
+                    var hasScope = jwt.TryGetPayloadValue<object>("scp", out var scope) || claimMap.ContainsKey("scp");
+                    var hasType = jwt.TryGetPayloadValue<object>("idtyp", out var tokenType) || claimMap.ContainsKey("idtyp");
+                    request.IsAppOnly = !hasScope && (!hasType || tokenType is "app");
+                    if ((!hasType || tokenType is "user") && scope is string scopes &&
+                        scopes.Split(' ').All(part => part.Length > 0 && part.All(c => c is >= '!' and <= '~' and not '"' and not '\\')) &&
+                        jwt.TryGetPayloadValue<object>("oid", out var oid) && oid is string { Length: 36 } id &&
+                        Guid.TryParseExact(id, "D", out var subject))
+                        request.EventData.ExportSubject = subject;
+                }
             }
             return (true, message, appid);
         }

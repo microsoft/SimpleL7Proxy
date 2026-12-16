@@ -36,7 +36,11 @@ Input includes cache reads and writes; cached tokens are reads only. An output-o
 These validity checks also apply with Tokenomics enabled; the observation switch does not disable them.
 Model-based normalization rejects invalid counters recognized by any provider map; a preferred or fallback schema cannot hide them.
 The `OpenAI` processor forwards only counters present on the wire, so a prompt-only or usage-free response is never reported as measured zero.
-Missing, partial, malformed, or invalid usage is unknown, not zero. Request-outcome summaries carry the request's HTTP method.
+Missing, partial, malformed, or invalid usage is unknown, not zero. Policy decisions and request outcomes carry the request's HTTP method.
+With pass-through usage observation enabled, `ObservePassThroughModel=true` and an exact `EventResponseModelMap` can add
+`ResponseModel` when a valid request object omits `model`. This is an estimate label, not a request model or priced spend.
+`UserAlias` and `CallerFeature` are separately opt-in reporting fields scoped to the verified caller app.
+**An alias key alone no longer enables user attribution.** See [attribution and estimate settings](docs/concepts/observability.md#attribute-calls-without-changing-policy).
 Companion labels mixed aggregates partial, leaves unknown chart gaps,
 uses `MatchedRoute` when raw paths are absent, and groups validated caller applications separately from users.
 Keep `AdmissionMode=off` unless admission enforcement has been independently qualified.

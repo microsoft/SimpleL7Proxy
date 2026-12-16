@@ -425,6 +425,127 @@ public sealed class PassThroughUsageObserverTests
     }
 
     [TestMethod]
+    public void ResponseModel_RequiresProofOfAbsenceAndAnExactMap() {
+        var options = ConfigParser.ApplyEnv(new() {
+            ["TokenomicsEnable"] = "false", ["ObserveRequestMetadata"] = "true", ["ObservePassThroughUsage"] = "true",
+            ["ObservePassThroughModel"] = "true", ["EventModelLabels"] = "canonical,second",
+            ["EventResponseModelMap"] = "wire=canonical,canonical=canonical,second=second"
+        }, new ProxyConfig());
+        var policy = new EventExportPolicy(options);
+        using var request = new RequestData();
+        using var response = Response(HttpStatusCode.OK, "application/json");
+        const string processor = StreamProcessorFactory.DEFAULT_PROCESSOR;
+        string? Export(string body, string spelling) {
+            request.ObserveMetadata(options, Encoding.UTF8.GetBytes(body));
+            var observer = ProxyWorker.CreateUsageObserver(options, request, response, processor, processor)!;
+            observer.Observe(Encoding.UTF8.GetBytes($$$"""{"model":"{{{spelling}}}","usage":{"input_tokens":2,"output_tokens":1}}"""));
+            observer.Complete();
+            Assert.IsTrue(observer.GetUsage(null).UsageAvailable);
+            var source = request.EventData;
+            source.Type = EventType.ProxyRequest;
+            source.Status = HttpStatusCode.OK;
+            source["ResponseModel"] = "second";
+            source.ExportResponseModel = observer.ResponseModel;
+            return policy.Project(source).GetValueOrDefault("ResponseModel");
+        }
+        Assert.AreEqual("canonical", Export("""{"input":[{"model":"nested"}]}""", "wire"), "one lookup only");
+        Assert.AreEqual("second", Export("{}", "second"), "explicit self mapping");
+        Assert.IsNull(Export("{}", "Wire"));
+        Assert.IsNull(Export("{}", "not-listed"));
+        foreach (var body in new[] { "", "null", "[]", "42", "{", "{} []", "{\"input\":[", """{"model":null}""",
+            """{"model":1}""", """{"model":{}}""", """{"model":[]}""", """{"model":""}""", """{"model":"unknown"}""",
+            """{"model":"canonical"}""", """{"model":"a","model":""}""", """{"mo\u0064el":false}""",
+            """{"Model":"ambiguous"}""", """{"input":1,"input":2}""", """{"input":"\ud800"}""" }) {
+            Assert.IsNull(Export(body, "wire"), body);
+        }
+        Assert.AreEqual("canonical", Export("{}", "wire"));
+        var data = request.EventData;
+        data["Model"] = "not-listed";
+        Assert.IsFalse(policy.Project(data).ContainsKey("ResponseModel"));
+        data.TryRemove("Model", out _);
+        data.Type = EventType.BackendRequest;
+        Assert.IsFalse(policy.Project(data).ContainsKey("ResponseModel"));
+        data.Type = EventType.Tokenomics;
+        data["RecordKind"] = "PolicyDecision";
+        Assert.IsFalse(policy.Project(data).ContainsKey("ResponseModel"));
+        data["RecordKind"] = "RequestOutcome";
+        Assert.AreEqual("canonical", policy.Project(data)["ResponseModel"]);
+        data.Exception = new IOException("copy failed");
+        Assert.IsFalse(policy.Project(data).ContainsKey("ResponseModel"));
+        data.Exception = null;
+        options.EventResponseModelMap = "wire=canonical";
+        data.ExportResponseModel = "canonical";
+        Assert.IsFalse(new EventExportPolicy(options).Project(data).ContainsKey("ResponseModel"), "no implicit self mapping");
+        options.EventResponseModelMap = "";
+        Assert.IsNull(Export("{}", "wire"));
+    }
+
+    [TestMethod]
+    public void ResponseModel_RejectsMalformedOrAmbiguousMapAtStartup() {
+        foreach (var map in new[] { "wire", "wire=", "=canonical", "wire=unlisted", "wire=Canonical", "wire=canonical,",
+            "wire=canonical,wire=canonical", "wire=canonical,wire=second", "wire==canonical", "wire=canonical,,x=second",
+            "*=canonical", "wire:1=canonical", "wire =canonical", "wire= canonical", ".wire=canonical",
+            "wire=canonical,canonical=second", " wire=canonical", "wire=canonical ",
+            new string('a', 65) + "=canonical" }) {
+            var options = ConfigParser.ApplyEnv(new() { ["EventResponseModelMap"] = map, ["EventModelLabels"] = "canonical,second" }, new());
+            Assert.ThrowsException<FormatException>(() => new EventExportPolicy(options), map);
+        }
+    }
+
+    [TestMethod]
+    public void ResponseModel_FollowsOnlyFinalEnvelopeAndNeverChangesUsageOrBytes() {
+        const string model = "wire-model";
+        var chat = ChatEvents.Replace("\"choices\":[]", "\"model\":\"wire-model\",\"choices\":[]");
+        var messages = AnthropicStart.Replace("\"message\":{", "\"message\":{\"model\":\"wire-model\",");
+        var terminal = ResponsesEnd.Replace("\"response\":{", "\"response\":{\"model\":\"wire-model\",");
+        var json = ResponsesJson.Replace("\"object\":", "\"model\":\"wire-model\",\"object\":");
+        var longest = new string('m', 64);
+        foreach (var (body, sse, expected) in new (string, bool, string?)[] {
+            (json, false, model), (json.Replace(model, longest), false, longest),
+            (json.Replace(model, longest + "x"), false, null), (json + " broken", false, null),
+            ("""{"output":[{"model":"wire-model"}],"tools":[{"model":"wire-model"}]}""", false, null),
+            ("""{"response":{"model":"wire-model"}}""", false, null),
+            ("""{"model":"wire-model","model":"wire-model"}""", false, null),
+            ("""{"model":null,"model":"wire-model"}""", false, null),
+            ("""{"model":"wire-model","usage":{"input_tokens":1e}}""", false, null),
+            ("""{"model":"wire-model","status":"failed"}""", false, null),
+            ("""{"model":"wire-model","type":"error"}""", false, null),
+            (chat, true, model), (chat.Replace("data: [DONE]", ""), true, null),
+            (messages + AnthropicEnd, true, model), (messages, true, null),
+            (messages + ChatEvents, true, null), (terminal + AnthropicEnd, true, null),
+            (ResponsesStart + terminal, true, model), (terminal + "data: {", true, null),
+            ("data: {\"type\":\"response.function_call_arguments.delta\"}\n\n" + terminal, true, model),
+            (terminal + terminal.Replace(model, "different"), true, null),
+            (terminal.Replace("\"response\":{", "\"response\":{},\"response\":{"), true, null),
+            (terminal.Replace("\"type\":", "\"type\":\"response.failed\",\"type\":"), true, null),
+            (terminal.Replace("\"completed\"", "\"incomplete\""), true, null),
+            (terminal + "data: {\"type\":\"response.failed\"}\n\n", true, null),
+            (terminal + "data: {\"error\":{\"message\":\"private\"}}\n\n", true, null),
+            (ResponsesStart.Replace("\"response\":{", "\"response\":{\"model\":\"wire-model\",") + ResponsesEnd, true, null),
+            (ResponsesEnd.Replace("\"response\":{", "\"response\":{\"output\":[{\"model\":\"wire-model\"}],"), true, null)
+        }) {
+            using var content = Content("", sse ? "text/event-stream" : "application/json");
+            var bytes = Encoding.UTF8.GetBytes(body);
+            var original = PassThroughUsageObserver.Create(content.Headers)!;
+            original.Observe(bytes);
+            original.Complete();
+            Assert.IsNull(original.ResponseModel);
+            var observer = PassThroughUsageObserver.Create(content.Headers, observeModel: true)!;
+            using var destination = new MemoryStream();
+            using var wrapper = observer.Wrap(destination);
+            foreach (var b in bytes) wrapper.WriteByte(b);
+            Assert.IsNull(observer.ResponseModel);
+            observer.Complete();
+            Assert.AreEqual(expected, observer.ResponseModel, body);
+            CollectionAssert.AreEqual(bytes, destination.ToArray());
+            var before = original.GetUsage(null);
+            var after = observer.GetUsage(null);
+            Assert.AreEqual((before.UsageAvailable, before.InputTokens, before.OutputTokens, before.CachedTokens),
+                (after.UsageAvailable, after.InputTokens, after.OutputTokens, after.CachedTokens));
+        }
+    }
+
+    [TestMethod]
     public async Task ObservedUsage_KeepsTheOutcomeExportShape()
     {
         var options = new ProxyConfig { TokenomicsEnable = false, ObserveRequestMetadata = true, ObservePassThroughUsage = true };

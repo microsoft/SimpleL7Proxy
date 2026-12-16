@@ -52,6 +52,8 @@ public sealed class EventExportPrivacyTests {
                     Duration = TimeSpan.FromMilliseconds(42), Exception = new InvalidOperationException(Marker),
                     MetricValues = new() { [Marker] = 1 },
                     ["MatchedRoute"] = Marker, ["ValidatedCallerAppId"] = Marker, ["UserAlias"] = Marker,
+                    ["CallerFeature"] = Marker, ["ResponseModel"] = Marker, ["x-gw-end-user"] = Marker,
+                    ["x-gw-feature"] = Marker, ["x-gw-session"] = Marker,
                     ["MID"] = Marker, ["ParentId"] = Marker, ["Path"] = "/" + Marker, ["Url"] = "?q=" + Marker,
                     ["UserId"] = Marker + "@example.invalid", ["RequestUserAgent"] = Marker,
                     ["Error"] = Marker, ["Message"] = Marker, ["Request-Authorization"] = "Bearer " + Marker,
@@ -113,8 +115,34 @@ public sealed class EventExportPrivacyTests {
     }
 
     [TestMethod]
+    public void AliasKeyAloneNeverEnablesIdentityExport() {
+        using var request = new RequestData { ValidatedCallerAppId = Guid.NewGuid() };
+        var source = request.EventData;
+        source.ExportCaller = request.ValidatedCallerAppId;
+        source.ExportSubject = Guid.NewGuid();
+        request.Headers["x-gw-end-user"] = Marker;
+        request.Headers["x-gw-feature"] = "approved";
+        var defaults = new EventExportPolicy();
+        var keyOnly = new EventExportPolicy(new() { EventUserAliasKey = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)) });
+        var expected = ProxyEvent.ConvertToJson(defaults.Project(source));
+        keyOnly.ApplyAttribution(request);
+        Assert.AreEqual(expected, ProxyEvent.ConvertToJson(keyOnly.Project(source)));
+        source.ExportSubject = null;
+        request.IsAppOnly = true;
+        keyOnly.ApplyAttribution(request);
+        Assert.AreEqual(expected, ProxyEvent.ConvertToJson(keyOnly.Project(source)));
+    }
+
+    [TestMethod]
     public async Task OnlyVerifiedClaimsCanSupplyCallerAndAppScopedSubject() {
-        var policy = new EventExportPolicy(new() { EventUserAliasKey = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)) });
+        var app = Guid.Parse(new string('a', 32));
+        var secondApp = Guid.NewGuid();
+        var policy = new EventExportPolicy(ConfigParser.ApplyEnv(new() {
+            ["EventUserAliasKey"] = Convert.ToBase64String(Enumerable.Range(0, 32).Select(i => (byte)i).ToArray()),
+            ["EventUserAliasDelegated"] = "true",
+            ["EventEndUserAppIds"] = $"{app:D},{secondApp:D}",
+            ["EventFeatureLabels"] = $"{app:D}/reports.v1"
+        }, new ProxyConfig()));
         using var rsa = RSA.Create(2048);
         var signingKey = new RsaSecurityKey(rsa);
         var validator = new IncomingAuthValidator();
@@ -123,30 +151,159 @@ public sealed class EventExportPrivacyTests {
         validator.Parse($"enabled=true;mode=oauth2;header=Authorization;issuer={issuer};audience={audience}");
         validator.validationParameters.ConfigurationManager = null;
         validator.validationParameters.IssuerSigningKey = signingKey;
-        var subject = Guid.NewGuid();
-        using var request = new RequestData();
-        async Task<string> Alias(Guid app) {
+        var subject = Guid.Parse(new string('c', 32));
+        using var request = new RequestData { UserID = "queue-user", Priority = 3, Workload = "ordinary" };
+        request.Headers["x-gw-end-user"] = new string('b', 64);
+        request.Headers["x-gw-feature"] = "reports.v1";
+        async Task<string?> Alias(Guid caller, object? scope = null, object? type = null, bool withSubject = true) {
+            var claims = new Dictionary<string, object> { ["azp"] = caller.ToString("D") };
+            if (withSubject) claims["oid"] = subject.ToString("D");
+            if (scope != null) claims["scp"] = scope;
+            if (type != null) claims["idtyp"] = type;
             var token = new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor {
-                Claims = new Dictionary<string, object> { ["azp"] = app.ToString("D"), ["oid"] = subject.ToString("D") },
+                Claims = claims,
                 Issuer = issuer, Audience = audience, Expires = DateTime.UtcNow.AddMinutes(5),
                 SigningCredentials = new SigningCredentials(signingKey, SecurityAlgorithms.RsaSha256)
             });
             Assert.IsTrue((await Server.ValidateBearerTokenAsync(token, "", validator, request, NullLogger.Instance)).isValid);
+            policy.ApplyAttribution(request);
             request.TokenomicsSummary = new TokenomicsSummaryEvent();
             var projected = policy.Project(request.TokenomicsSummary);
-            Assert.AreEqual(app.ToString("D"), projected["ValidatedCallerAppId"]);
-            return projected["UserAlias"];
+            Assert.AreEqual(caller.ToString("D"), projected["ValidatedCallerAppId"]);
+            Assert.AreEqual(caller == app ? "reports.v1" : null, projected.GetValueOrDefault("CallerFeature"));
+            return projected.GetValueOrDefault("UserAlias");
         }
-        var firstApp = Guid.NewGuid();
-        var first = await Alias(firstApp);
-        Assert.AreEqual(64, first.Length);
-        Assert.AreEqual(first, await Alias(firstApp));
-        Assert.AreNotEqual(first, await Alias(Guid.NewGuid()));
-        request.EventData["ValidatedCallerAppId"] = firstApp.ToString("D");
+        const string delegated = "28aecf9961dd30fffe780678baaa434ff1e18f55f1c3e779329f44d6f98ce627";
+        const string asserted = "4373543e9bc7c4d90ab0bb2bcfcc020e1a255779a06660a38e2e7ab30e241de7";
+        Assert.AreEqual(delegated, await Alias(app, "read write", "user"));
+        Assert.AreEqual(delegated, await Alias(app, "read"));
+        Assert.AreNotEqual(delegated, await Alias(secondApp, "read"));
+        Assert.AreEqual(asserted, await Alias(app, type: "app"));
+        Assert.AreEqual(asserted, await Alias(app, withSubject: false));
+        Assert.AreNotEqual(asserted, await Alias(secondApp));
+        Assert.IsNull(await Alias(Guid.NewGuid()));
+        Assert.IsNull(await Alias(app, "read", withSubject: false));
+        Assert.IsNull(await Alias(app, "read", "app"));
+        Assert.IsNull(await Alias(app, type: "user"));
+        foreach (var invalid in new object[] { "", " ", "a  b", "a\"b", "a\\b", 123, new[] { "read", "write" },
+            Array.Empty<string>(), new[] { "app" }, JsonElement.Parse("null") }) {
+            Assert.IsNull(await Alias(app, invalid), $"malformed scope: {JsonSerializer.Serialize(invalid)}");
+            Assert.IsNull(await Alias(app, type: invalid), $"malformed token type: {JsonSerializer.Serialize(invalid)}");
+        }
+        Assert.AreEqual(("queue-user", 3, "ordinary", false, false),
+            (request.UserID, request.Priority, request.Workload, request.IsPremiumWorkload, request.IsCriticalWorkload));
+        Assert.AreEqual(asserted, await Alias(app));
+        request.EventData["ValidatedCallerAppId"] = app.ToString("D");
         request.EventData["UserId"] = subject.ToString("D");
         Assert.IsFalse((await Server.ValidateBearerTokenAsync("", "", validator, request, NullLogger.Instance)).isValid);
+        policy.ApplyAttribution(request);
         var denied = policy.Project(request.EventData);
-        Assert.IsFalse(denied.ContainsKey("ValidatedCallerAppId") || denied.ContainsKey("UserAlias"));
+        Assert.IsFalse(denied.ContainsKey("ValidatedCallerAppId") || denied.ContainsKey("UserAlias") || denied.ContainsKey("CallerFeature"));
+    }
+
+    [TestMethod]
+    public void AppAttribution_DropsInvalidOrUnreviewedHeadersAndNeverExportsRawValues() {
+        var app = Guid.NewGuid();
+        var options = new ProxyConfig {
+            EventUserAliasKey = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)),
+            EventEndUserAppIds = [app.ToString("D")], EventFeatureLabels = [$"{app:D}/reports.v1"],
+            TokenomicsEnable = false, ObserveRequestMetadata = true, ObservePassThroughUsage = true,
+            ObservePassThroughModel = true, EventResponseModelMap = $"{Marker}=reviewed-model", EventModelLabels = ["reviewed-model"]
+        };
+        var policy = new EventExportPolicy(options);
+        using var request = new RequestData { ValidatedCallerAppId = app, IsAppOnly = true };
+        var data = request.EventData;
+        data.Type = EventType.ProxyRequest;
+        data.ExportCaller = app;
+        data["UserAlias"] = new string('d', 64);
+        data["UserId"] = data["x-gw-session"] = data["x-gw-end-user"] = Marker;
+        data["CallerFeature"] = "reports.v1";
+        request.Headers["x-gw-feature"] = Marker;
+        foreach (var value in new[] { "", new string('e', 21), new string('e', 129), Guid.NewGuid().ToString("N"),
+            Guid.NewGuid().ToString("D").ToUpperInvariant(), Guid.NewGuid().ToString("B"), "user@domain.example.invalid",
+            Marker + ":id", Marker + "/id", Marker + ".id", Marker + " id", Marker + "," + Marker }) {
+            request.Headers["x-gw-end-user"] = value;
+            policy.ApplyAttribution(request);
+            var projected = policy.Project(data);
+            Assert.IsFalse(projected.ContainsKey("UserAlias") || projected.ContainsKey("CallerFeature"));
+        }
+        request.Headers["x-gw-end-user"] = Marker;
+        request.Headers.Add("x-gw-end-user", Marker);
+        policy.ApplyAttribution(request);
+        Assert.IsFalse(policy.Project(data).ContainsKey("UserAlias"));
+        request.Headers.Remove("x-gw-end-user");
+        policy.ApplyAttribution(request);
+        request.Headers["x-gw-end-user"] = Marker;
+        Assert.IsFalse(policy.Project(data).ContainsKey("UserAlias"), "A later profile must not supply attribution.");
+        foreach (var value in new[] { "Reports.v1", "-bad", ".bad", new string('a', 49), "unknown", "reports.v1,reports.v1" }) {
+            request.Headers["x-gw-feature"] = value;
+            policy.ApplyAttribution(request);
+            Assert.IsFalse(policy.Project(data).ContainsKey("CallerFeature"));
+        }
+        var alias = policy.Project(data)["UserAlias"];
+        foreach (var length in new[] { 22, 128 }) {
+            request.Headers["x-gw-end-user"] = new string('_', length);
+            policy.ApplyAttribution(request);
+            Assert.AreNotEqual(alias, policy.Project(data)["UserAlias"]);
+        }
+        request.Headers["x-gw-end-user"] = " " + Marker + " ";
+        request.Headers["x-gw-feature"] = "reports.v1";
+        policy.ApplyAttribution(request);
+        var off = new EventExportPolicy().Project(data);
+        Assert.IsFalse(off.ContainsKey("UserAlias") || off.ContainsKey("CallerFeature"));
+        data.Status = HttpStatusCode.OK;
+        data.ExportResponseModel = Marker;
+        request.TokenomicsSummary = new TokenomicsSummaryEvent { Type = EventType.Tokenomics, Method = "POST" };
+        request.TokenomicsSummary.PrepForFinalStats(HttpStatusCode.OK, TimeSpan.Zero, "", "", 1, 1, null);
+        var recorder = new Recorder();
+        using var config = TelemetryConfiguration.CreateDefault();
+        config.TelemetryChannel = recorder;
+        config.ConnectionString = $"InstrumentationKey={Guid.NewGuid():D}";
+        var original = (ProxyEvent.AIAttr, ProxyEvent.ConAttr, ProxyEvent.EventAttr);
+        ProxyEvent.Initialize(Options.Create(options), recorder, telemetryClient: new TelemetryClient(config));
+        ProxyEvent.EventAttr = ProxyEvent.AIAttr = LogTargetAttr.From(["*"]);
+        ProxyEvent.ConAttr = new();
+        try {
+            foreach (var record in new[] { data, request.TokenomicsSummary, new ProxyEvent(data) { Type = EventType.ServerError },
+                new ProxyEvent(data) { Type = EventType.CustomEvent, ExportAdmission = ("S7P-Admission", null) } }) {
+                record.SendEvent();
+                foreach (var wire in new[] { recorder.Events[^1], recorder.Telemetry[^1] }) {
+                    StringAssert.Contains(wire, alias);
+                    StringAssert.Contains(wire, "reports.v1");
+                    Assert.IsFalse(wire.Contains(Marker) || wire.Contains("ai.user.") || wire.Contains("ai.session."));
+                }
+            }
+            StringAssert.Contains(recorder.Telemetry[1], "POST Tokenomics");
+            StringAssert.Contains(recorder.Telemetry[1], "\"HttpMethod\":\"POST\"");
+            StringAssert.Contains(recorder.Telemetry[0], "reviewed-model");
+            StringAssert.Contains(recorder.Events[0], "reviewed-model");
+            request.Headers["x-gw-feature"] = Marker;
+            policy.ApplyAttribution(request);
+            data.ExportResponseModel = "unmapped-" + Marker;
+            data.SendEvent();
+            foreach (var wire in new[] { recorder.Events[^1], recorder.Telemetry[^1] }) {
+                StringAssert.Contains(wire, alias);
+                Assert.IsFalse(wire.Contains(Marker) || wire.Contains("CallerFeature") || wire.Contains("ResponseModel"));
+            }
+        } finally {
+            (ProxyEvent.AIAttr, ProxyEvent.ConAttr, ProxyEvent.EventAttr) = original;
+            ProxyEvent.Initialize(Options.Create(new ProxyConfig()), new Recorder());
+        }
+        data.Reset();
+        data.ExportCaller = app;
+        Assert.IsFalse(policy.Project(data).ContainsKey("UserAlias") || policy.Project(data).ContainsKey("CallerFeature"));
+    }
+
+    [TestMethod]
+    public void Attribution_RejectsInvalidConfigurationBeforeExport() {
+        foreach (var options in new[] {
+            new ProxyConfig { EventUserAliasDelegated = true },
+            new ProxyConfig { EventEndUserAppIds = [Guid.NewGuid().ToString("D")] },
+            new ProxyConfig { EventEndUserAppIds = ["invalid"], EventUserAliasKey = Convert.ToBase64String(new byte[32]) },
+            new ProxyConfig { EventFeatureLabels = ["invalid/reports"] },
+            new ProxyConfig { EventFeatureLabels = [$"{Guid.NewGuid():D}/Premium"] },
+            new ProxyConfig { EventFeatureLabels = [$"{Guid.NewGuid():D}/{new string('a', 49)}"] }
+        }) Assert.ThrowsException<FormatException>(() => new EventExportPolicy(options));
     }
 
     [TestMethod]

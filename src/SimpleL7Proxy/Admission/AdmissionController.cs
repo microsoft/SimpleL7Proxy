@@ -1253,7 +1253,7 @@ public sealed partial class AdmissionController : IConfigChangeSubscriber
             Type = EventType.CustomEvent,
             ExportAdmission = (name, policyVersion),
             ExportCaller = rd?.EventData.ExportCaller,
-            ExportSubject = rd?.EventData.ExportSubject,
+            ExportAttribution = rd?.EventData.ExportAttribution ?? default,
             ExportRoute = rd?.EventData.ExportRoute,
             MID = rd?.MID ?? string.Empty,
             ParentId = rd?.ParentId is { Length: > 0 } parentId ? parentId : rd?.MID ?? string.Empty,
