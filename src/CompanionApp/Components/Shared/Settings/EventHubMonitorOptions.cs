@@ -39,4 +39,18 @@ public sealed class EventHubMonitorOptions
 
     /// <summary>Server-wide observability publication interval in seconds; circuits subscribe to publications.</summary>
     public int RefreshSeconds { get; set; } = 5;
+
+    /// <summary>
+    /// Hours that individual requests stay in memory for EventHub Monitor and Insights, counted from when CompanionApp
+    /// received them. Values below 1 use 1.
+    /// </summary>
+    public int RequestRetentionHours { get; set; } = 1;
+
+    /// <summary>
+    /// Most requests kept in memory; when the cap is reached the oldest are dropped first. Values below 1 use the default.
+    /// </summary>
+    public int MaxRetainedRequests { get; set; } = DefaultMaxRetainedRequests;
+
+    /// <summary>Default for <see cref="MaxRetainedRequests"/>.</summary>
+    public const int DefaultMaxRetainedRequests = 20_000;
 }

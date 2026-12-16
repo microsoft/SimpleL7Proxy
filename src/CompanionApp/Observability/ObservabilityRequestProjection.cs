@@ -19,11 +19,14 @@ public sealed class ObservabilityRequestProjection
     private readonly string SelectedModelFilter;
     private readonly string SelectedApplicationFilter;
     private readonly ApplicationNames _applicationNames;
+    private readonly DateTimeOffset? _windowStartUtc;
     private const bool IsConnected = true;
 
-    internal ObservabilityRequestProjection(MonitorSnapshot snapshot, ObservabilityMonitorSnapshot frozenSnapshot, IReadOnlyDictionary<MultiRequestStatusItem, ObservedRequestSnapshot> sourceRequests, IReadOnlyList<ProxyMetricsCatalog.ScopeOption> scopes, string scopeId, string environment, string user, string model, string application, ApplicationNames? applicationNames = null)
+    internal ObservabilityRequestProjection(MonitorSnapshot snapshot, ObservabilityMonitorSnapshot frozenSnapshot, IReadOnlyDictionary<MultiRequestStatusItem, ObservedRequestSnapshot> sourceRequests, IReadOnlyList<ProxyMetricsCatalog.ScopeOption> scopes, string scopeId, string environment, string user, string model, string application, ApplicationNames? applicationNames = null, TimeSpan? window = null)
     {
         _applicationNames = applicationNames ?? ApplicationNames.Empty;
+        Window = window;
+        _windowStartUtc = window is { } duration ? frozenSnapshot.TimestampUtc - duration : null;
         _snapshot = snapshot;
         Snapshot = frozenSnapshot;
         _sourceRequests = sourceRequests;
@@ -33,7 +36,8 @@ public sealed class ObservabilityRequestProjection
         SelectedUserFilter = user;
         SelectedModelFilter = model;
         SelectedApplicationFilter = application;
-        AnalyticsRequests = FilterHistoryItemsByScope().Where(MatchesSelectedFilters).ToImmutableArray();
+        AnalyticsRequests = FilterHistoryItemsByScope().Where(MatchesSelectedFilters).Where(IsInWindow).ToImmutableArray();
+        WindowStats = RequestWindowStats.Summarize(_snapshot.Requests.Where(IsInWindow));
         FilteredRequests = AnalyticsRequests.Select(item => _sourceRequests[item]).ToImmutableArray();
         HistoryItems = FilteredRequests.Where(item => !string.Equals(item.EventType, "S7P-BackendRequest", StringComparison.OrdinalIgnoreCase)).ToImmutableArray();
         EnvironmentFilterOptions = BuildEnvironmentFilterOptions();
@@ -51,6 +55,10 @@ public sealed class ObservabilityRequestProjection
     }
 
     public ObservabilityMonitorSnapshot Snapshot { get; }
+    /// <summary>Selected time window, or null for every retained request.</summary>
+    public TimeSpan? Window { get; }
+    /// <summary>Completed-request totals for the window across all scopes and filters, like the monitor's global stats.</summary>
+    public RequestWindowStats WindowStats { get; }
     public IReadOnlyList<ObservedRequestSnapshot> FilteredRequests { get; }
     public IReadOnlyList<ObservedRequestSnapshot> HistoryItems { get; }
     internal MonitorSnapshot AnalyticsSnapshot => _snapshot;
@@ -83,6 +91,10 @@ public sealed class ObservabilityRequestProjection
             ?? ExtractHeaderValue(item.RequestHeadersText, "MatchedRoute")
             ?? ExtractHeaderValue(item.ResponseHeadersText, "MatchedRoute");
     }
+
+    // Requests without a known time stay visible in every window rather than disappearing.
+    private bool IsInWindow(MultiRequestStatusItem item) =>
+        _windowStartUtc is not { } start || ObservabilityRequestTime.Resolve(item) is not { } time || time >= start;
 
     private IReadOnlyList<ApplicationCount> BuildApplicationCounts(bool success) => AnalyticsRequests
         .Where(item => item.EventType is "S7P-ProxyRequest" or "S7P-ProxyRequestExpired")

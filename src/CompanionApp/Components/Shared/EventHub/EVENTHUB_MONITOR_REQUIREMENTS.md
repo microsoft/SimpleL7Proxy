@@ -22,7 +22,8 @@
 
 **TL;DR**
 - Input is a stream of newline-delimited JSON `S7P-*` events from Azure Event Hub (or a local file).
-- Events are aggregated into an in-memory store; requests are retained for **1 hour**.
+- Events are aggregated into an in-memory store; requests are retained for **`RequestRetentionHours`** (default **1 hour**), up to **`MaxRetainedRequests`** (default 20,000).
+- `/eventhub` and `/insights` show one selected time window: **Last 1 h** (default), **Last 24 h** or **Last 7 d**.
 - One server-side publisher produces immutable snapshots every **`RefreshSeconds`** (default 5s); `/eventhub` and `/insights` subscribe to its `Changed` notification. Browser circuits MUST NOT run separate polling loops.
 
 ---
@@ -50,7 +51,7 @@
 ### D.1 Transport
 - REQUIRED: The reader is a `BackgroundService` (singleton, server-side). One shared store feeds all connected browser circuits.
 - The reader connects to Event Hub when `eventhub_enabled = true` **and** configuration is valid; otherwise it stays idle.
-- On startup, if `LocalFilePath` is set and the file exists, the file is imported first with **request aging disabled** (records are not purged by the 1-hour window). Live Event Hub mode keeps aging **enabled**.
+- On startup, if `LocalFilePath` is set and the file exists, the file is imported first with **request aging disabled** (records are not purged by the retention window or the request cap). Live Event Hub mode keeps aging **enabled**.
 - Auth order: connection string → on `LocalAuthDisabled` rejection, retry with `DefaultAzureCredential` (managed identity).
 - Each record MUST be a JSON object. Records that are not objects, fail to parse, or have no `Type` field MUST be skipped (counted as skipped, never crash the reader).
 
@@ -77,8 +78,9 @@ Records are routed by their `Type` field. All other `Type` values MUST be ignore
 
 ## E. Store, Retention & Snapshot
 
-- Requests are held oldest-first in memory. **Retention = 1 hour** when aging is enabled; purge occurs on every add and on every snapshot read.
+- Requests are held oldest-first in memory. When aging is enabled, a request is purged **`RequestRetentionHours`** (default 1) after CompanionApp received it, and the oldest requests are purged while more than **`MaxRetainedRequests`** (default 20,000) are held; purge occurs on every add and on every snapshot read.
 - Local-file import sets **DisableRequestAging = true** → no purge (full file remains visible).
+- The selected window filters request-derived sections (request panel, Paths, Users, Applications, Endpoints, Insights charts) by request time: the observation time of the final event, or the proxy's arrival time plus duration when the final event was observed more than 5 minutes later (for example, replayed at startup). Requests without a known time appear in every window. Runtime/fleet values and the store's global stats are not windowed.
 - `RequestsPerSecond` is computed over a trailing **5-second** window.
 - A monotonic `RequestNumber` is assigned by the store per added item.
 - The reader MUST serialize lifecycle changes and catalog ingestion with publication capture. `ObservabilityDashboardStore` MUST publish one versioned `ObservabilitySnapshot` containing monitor state, scope choices and catalog groups from the same capture.
@@ -96,7 +98,7 @@ Records are routed by their `Type` field. All other `Type` values MUST be ignore
 Layout (desktop, ≥992px): three columns — **Request status** (left/order-1), **Runtime stats + Paths + Users** (center/order-2), **Backends + Endpoints** (right/order-3).
 
 ### F.1 Runtime stats — tile "Request"
-Primary = `TotalRequests` (non-backend request count), subtitle "last hour". Tile CSS = `success` when `SuccessRate ≥ 95`, else `warning`.
+Primary = `TotalRequests` (non-backend request count) in the selected window, across all scopes and filters; subtitle "last 1 h", "last 24 h" or "last 7 d", followed by "· N retained" when the window is longer than the retention. Tile CSS = `success` when `SuccessRate ≥ 95`, else `warning`. Success, Failed, Completed, Avg size and the Server tile's backend average use the same windowed requests.
 
 | Metric | Source / rule |
 | --- | --- |
@@ -226,6 +228,8 @@ Renders `HistoryItems` = snapshot requests **excluding** `S7P-BackendRequest`, o
 | `ConsumerGroup` | `$Default` | Consumer group. |
 | `StartPosition` | `latest` | `latest` or `earliest`. |
 | `RefreshSeconds` | `5` | UI snapshot cadence. |
+| `RequestRetentionHours` | `1` | Hours a request stays in memory after CompanionApp receives it; values below 1 use 1. |
+| `MaxRetainedRequests` | `20000` | Most requests kept in memory; the oldest are purged first. Values below 1 use the default. |
 
 Environment variables override: `EVENTHUB_CONNECTIONSTRING`, `EVENTHUB_NAME`, `EVENTHUB_CONSUMER_GROUP`, `EVENTHUB_NAMESPACE`.
 
@@ -236,7 +240,7 @@ Environment variables override: `EVENTHUB_CONNECTIONSTRING`, `EVENTHUB_NAME`, `E
 1. `S7P-BackendRequest` MUST NOT appear in the request panel or any runtime aggregate; it MUST feed Endpoints only.
 2. A `backendLog` string MUST be counted once per Endpoints aggregate (no double-count between attempt and proxy-summary echoes).
 3. Final `S7P-ProxyRequest` MUST own lifecycle/phase removal for its key.
-4. Request retention MUST be 1 hour with aging enabled; local-file import MUST disable aging.
+4. Request retention MUST follow `RequestRetentionHours` (default 1 hour) and `MaxRetainedRequests` with aging enabled; local-file import MUST disable aging.
 5. `RequestsPerSecond` MUST use a trailing 5s window.
 6. Success MUST be defined as HTTP status in [200,300) for runtime success rate, and [200,400) for Paths/Users classification (note: these two definitions differ intentionally — preserve both).
 7. Server CB MUST report open when all observed endpoints are open, and MUST reset on a 2xx–3xx final request.

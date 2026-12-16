@@ -61,7 +61,7 @@ public sealed class ObservabilityDashboardStore : BackgroundService {
                 PublishedUtc = now,
                 LastDataReceivedUtc = monitor.LastDataUtc > catalog.LastDataReceivedUtc
                     ? monitor.LastDataUtc : catalog.LastDataReceivedUtc,
-                WindowStartUtc = now - EventHubMonitorStore.RequestRetention,
+                WindowStartUtc = now - _monitor.RequestRetention,
                 WindowEndUtc = now,
                 IsReplay = _monitor.DisableRequestAging,
                 RetentionTruncated = catalog.RetentionTruncated,

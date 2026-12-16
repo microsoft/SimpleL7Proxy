@@ -126,6 +126,10 @@ Only the fields for the selected backend are used. Blob Storage and Cosmos DB au
 - `CheckpointStorage`: Not used by the current reader. Leave it empty; setting a value does not enable saved checkpoints.
 - `StartPosition`: Where reading begins when the reader starts. Use `latest` for new events or `earliest` to also read retained events; the reader does not resume from a saved checkpoint after a restart.
 - `RefreshSeconds`: How often the monitoring pages refresh, in seconds. A value of `5` refreshes the views every five seconds; it does not control how often the proxy publishes events.
+- `RequestRetentionHours`: How many hours **EventHub Monitor** and **Insights** keep each request in memory after CompanionApp receives it. The default `1` keeps the last hour; set `168` to keep a week, for example to see nightly batches. Values below `1` use `1`. Tokenomics has its own retained window, described below.
+- `MaxRetainedRequests`: The most requests kept in memory, default `20000`. When the cap is reached, the oldest requests are dropped first, so memory stays bounded even with a long retention. Each request holds its event fields and phase text; lower the cap on small replicas. Values below `1` use the default.
+
+Both pages have a **Last 1 h**, **Last 24 h**, and **Last 7 d** window selector, defaulting to **Last 1 h**. The window filters the request list, Paths, Users, Applications, Endpoints, the Request and Server tiles, and the Insights charts; backend health, fleet values, rates and enqueue counts stay global. A window longer than `RequestRetentionHours` shows only the retained requests, and the Request tile says so, for example `last 24 h · 1 h retained`. A request is placed at the time CompanionApp observed its final event, except that a final event observed more than five minutes after the proxy completed the request, such as an event replayed at startup with `StartPosition=earliest`, is placed at the proxy's completion time.
 
 See [Event Hub setup](testing.md#event-hub-setup-for-eventhub-monitor-and-insights) for the required permissions, authentication choices, and live-telemetry checks.
 

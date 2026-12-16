@@ -11,7 +11,7 @@ public sealed class ObservabilityProjectionCache
     private readonly ObservabilitySnapshot _publication;
     private readonly MonitorSnapshot _analyticsSnapshot;
     private readonly IReadOnlyDictionary<MultiRequestStatusItem, ObservedRequestSnapshot> _sourceRequests;
-    private readonly Dictionary<(string Scope, string Environment, string User, string Model, string Application), ObservabilityRequestProjection> _requests = new();
+    private readonly Dictionary<(string Scope, string Environment, string User, string Model, string Application, TimeSpan? Window), ObservabilityRequestProjection> _requests = new();
     private readonly Dictionary<(ObservabilityRequestProjection Requests, string ShareMetric, string TrendMetrics), InsightsProjection> _insights = new();
 
     private ObservabilityProjectionCache(ObservabilitySnapshot publication)
@@ -32,12 +32,12 @@ public sealed class ObservabilityProjectionCache
     /// <summary>Materializes detached inspector rows once for a circuit receiving this publication.</summary>
     public ObservabilityCircuitView CreateCircuitView() => new(_publication.Monitor);
 
-    /// <summary>Returns prepared endpoint, path, user, and filter projections for the supplied query.</summary>
-    public ObservabilityRequestProjection GetRequests(string scope, string environment, string user, string model, string application = "All applications")
+    /// <summary>Returns prepared endpoint, path, user, and filter projections for the supplied query and optional time window.</summary>
+    public ObservabilityRequestProjection GetRequests(string scope, string environment, string user, string model, string application = "All applications", TimeSpan? window = null)
     {
         lock (_gate)
         {
-            var key = (scope, environment, user, model, application);
+            var key = (scope, environment, user, model, application, window);
             if (!_requests.TryGetValue(key, out var projection))
             {
                 // Bound arbitrary user queries while retaining currently displayed projections.
@@ -48,7 +48,7 @@ public sealed class ObservabilityProjectionCache
                 }
 
                 projection = new(_analyticsSnapshot, _publication.Monitor, _sourceRequests, _publication.Scopes, scope, environment, user, model, application,
-                    _publication.ApplicationNames);
+                    _publication.ApplicationNames, window);
                 _requests.Add(key, projection);
             }
 

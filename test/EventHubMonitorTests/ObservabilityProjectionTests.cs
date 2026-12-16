@@ -288,6 +288,57 @@ public sealed class ObservabilityProjectionTests {
     }
 
     [TestMethod]
+    public void Window_FiltersByRequestTimeAndPlacesReplayedEventsAtTheirOriginalTime() {
+        var replayed = Request(2, "alice", "model-one", 200, "/replayed") with {
+            EnqueuedAtUtc = Anchor.AddDays(-3), Duration = TimeSpan.FromSeconds(30), FinalizedAtUtc = Anchor,
+        };
+        var cache = ObservabilityProjectionCache.For(CreatePublication(
+            Request(1, "alice", "model-one", 200, "/live") with { EnqueuedAtUtc = Anchor.AddSeconds(-20), Duration = TimeSpan.FromSeconds(18) },
+            replayed,
+            Request(3, "alice", "model-one", 500, "/yesterday") with { FinalizedAtUtc = Anchor.AddHours(-20) },
+            Request(4, "alice", "model-one", 200, "/unknown-time") with { FinalizedAtUtc = null, EnqueuedAtUtc = null }));
+        int[] Numbers(TimeSpan window) => cache.GetRequests("all", "All envs", "All users", "All models", window: window)
+            .HistoryItems.Select(item => item.RequestNumber).Order().ToArray();
+
+        CollectionAssert.AreEqual(new[] { 1, 4 }, Numbers(TimeSpan.FromHours(1)),
+            "A replayed final event is placed when the proxy completed it; an unknown time stays visible.");
+        CollectionAssert.AreEqual(new[] { 1, 3, 4 }, Numbers(TimeSpan.FromHours(24)));
+        CollectionAssert.AreEqual(new[] { 1, 2, 3, 4 }, Numbers(TimeSpan.FromDays(7)));
+        Assert.AreEqual(4, cache.GetRequests("all", "All envs", "All users", "All models").HistoryItems.Count, "No window keeps every retained request.");
+        Assert.AreEqual(Anchor.AddDays(-3).AddSeconds(30), ObservabilityRequestTime.Resolve(replayed.ToStatusItem()));
+
+        var otherReplica = cache.GetRequests("replica:app-a:r2", "All envs", "All users", "All models", window: TimeSpan.FromHours(24));
+        Assert.AreEqual(0, otherReplica.HistoryItems.Count);
+        Assert.AreEqual(3, otherReplica.WindowStats.TotalRequests, "Window stats ignore scope and filters, like the monitor's global stats.");
+        Assert.AreEqual(1, otherReplica.WindowStats.Failed);
+    }
+
+    [TestMethod]
+    public void Insights_LongerWindowsUseCoarserBucketsAcrossTheWholeWindow() {
+        var cache = ObservabilityProjectionCache.For(CreatePublication(
+            Request(1, "alice", "model-one", 200, "/recent") with { FinalizedAtUtc = Anchor.AddMinutes(-2) },
+            Request(2, "alice", "model-one", 200, "/night") with { FinalizedAtUtc = Anchor.AddHours(-9) }));
+        InsightsProjection Insights(TimeSpan window) => cache.GetInsights(
+            cache.GetRequests("all", "All envs", "All users", "All models", window: window), "__calls", new[] { "__total_queries" });
+
+        var hour = Insights(TimeSpan.FromHours(1));
+        Assert.AreEqual("Window: Last 5 mins data", hour.TrendWindowLabel, "The one-hour view still narrows to recent activity.");
+        Assert.AreEqual(1, hour.UsageTrendPoints.Sum(point => point.Calls));
+
+        var day = Insights(TimeSpan.FromHours(24));
+        Assert.AreEqual(97, day.UsageTrendPoints.Count, "24 h uses 15-minute buckets across the whole window.");
+        Assert.AreEqual(2, day.UsageTrendPoints.Sum(point => point.Calls));
+        Assert.AreEqual("Window: Last 24 hours data", day.TrendWindowLabel);
+        Assert.AreEqual(2, day.UserTrendLines.Single().Values.Sum());
+        var night = day.UsageTrendSlots.Single(slot => day.RequestsForSlot(slot).Any(item => item.RequestNumber == 2));
+        Assert.IsTrue(night.EndExclusiveUtc - night.StartUtc > TimeSpan.FromHours(1), "Slots span whole 15-minute buckets.");
+
+        var week = Insights(TimeSpan.FromDays(7));
+        Assert.AreEqual(169, week.UsageTrendPoints.Count);
+        Assert.AreEqual("Window: Last 7 days data", week.TrendWindowLabel);
+    }
+
+    [TestMethod]
     public void Cache_QueryAndMetricChangesRefreshImmediatelyWithoutAnotherPublication() {
         var publication = CreateUsagePublication();
         var cache = ObservabilityProjectionCache.For(publication);

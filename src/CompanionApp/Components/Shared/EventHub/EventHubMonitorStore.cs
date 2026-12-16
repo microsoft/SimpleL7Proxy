@@ -1,3 +1,5 @@
+using Microsoft.Extensions.Options;
+
 namespace CompanionApp.Components.Shared;
 
 /// <summary>
@@ -7,12 +9,16 @@ namespace CompanionApp.Components.Shared;
 /// Blazor circuits subscribe to the publisher rather than this store's per-ingest signals.
 ///
 /// Backend health and fleet info reflect only the latest reported values. Requests are
-/// retained in memory for <see cref="RequestRetention"/> and then purged.
+/// retained in memory for <see cref="RequestRetention"/>, up to <see cref="MaxRetainedRequests"/>,
+/// and then purged oldest first.
 /// </summary>
 public sealed class EventHubMonitorStore
 {
     /// <summary>How long individual request records are kept before being purged.</summary>
-    public static readonly TimeSpan RequestRetention = TimeSpan.FromHours(1);
+    public TimeSpan RequestRetention { get; }
+
+    /// <summary>Most request records kept; the oldest are purged first when the cap is exceeded.</summary>
+    public int MaxRetainedRequests { get; }
 
     /// <summary>Trailing window used to compute requests-per-second.</summary>
     private static readonly TimeSpan RateWindow = TimeSpan.FromSeconds(5);
@@ -58,9 +64,14 @@ public sealed class EventHubMonitorStore
 
     public bool DisableRequestAging { get; set; }
 
-    public EventHubMonitorStore(TimeProvider? timeProvider = null)
+    public EventHubMonitorStore(TimeProvider? timeProvider = null, IOptions<EventHubMonitorOptions>? options = null)
     {
         _time = timeProvider ?? TimeProvider.System;
+        var settings = options?.Value ?? new EventHubMonitorOptions();
+        RequestRetention = TimeSpan.FromHours(Math.Max(1, settings.RequestRetentionHours));
+        MaxRetainedRequests = settings.MaxRetainedRequests < 1
+            ? EventHubMonitorOptions.DefaultMaxRetainedRequests
+            : settings.MaxRetainedRequests;
     }
 
     /// <summary>
@@ -602,7 +613,8 @@ public sealed class EventHubMonitorStore
     private void PurgeExpired(DateTimeOffset now)
     {
         var cutoff = now - RequestRetention;
-        while (_requests.First is { } first && first.Value.ReceivedUtc < cutoff)
+        while (_requests.First is { } first
+            && (first.Value.ReceivedUtc < cutoff || _requests.Count > MaxRetainedRequests))
         {
             _requests.RemoveFirst();
         }

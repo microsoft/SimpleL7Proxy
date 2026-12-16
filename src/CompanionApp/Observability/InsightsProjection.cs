@@ -12,6 +12,9 @@ public sealed class InsightsProjection
     private readonly string _selectedUserShareMetricKey;
     private readonly HashSet<string> _selectedTrendMetricKeys;
     private readonly DateTimeOffset _publishedUtc;
+    private readonly TimeSpan _window;
+    private readonly TimeSpan _usageBucketSize;
+    private readonly TimeSpan _userBucketSize;
     private readonly IReadOnlyDictionary<MultiRequestStatusItem, DateTimeOffset?> _requestTimestamps;
     private readonly IReadOnlyDictionary<MultiRequestStatusItem, UsageTotals> _requestUsage;
     private MonitorSnapshot _snapshot => _requests.AnalyticsSnapshot;
@@ -21,9 +24,16 @@ public sealed class InsightsProjection
     {
         _requests = requests;
         _publishedUtc = requests.Snapshot.TimestampUtc != default ? requests.Snapshot.TimestampUtc : publishedUtc;
+        // The one-hour window keeps its minute buckets; longer windows use coarser buckets of comparable count.
+        _window = requests.Window ?? TimeSpan.FromHours(1);
+        (_usageBucketSize, _userBucketSize) = _window <= TimeSpan.FromHours(1)
+            ? (TimeSpan.FromMinutes(1), TimeSpan.FromSeconds(5))
+            : _window <= TimeSpan.FromHours(24)
+                ? (TimeSpan.FromMinutes(15), TimeSpan.FromMinutes(5))
+                : (TimeSpan.FromHours(1), TimeSpan.FromHours(1));
         _selectedUserShareMetricKey = shareMetric;
         _selectedTrendMetricKeys = new(selectedMetrics, StringComparer.OrdinalIgnoreCase);
-        _requestTimestamps = requests.AnalyticsRequests.ToDictionary(item => item, ResolveRequestTimestampUtc);
+        _requestTimestamps = requests.AnalyticsRequests.ToDictionary(item => item, ObservabilityRequestTime.Resolve);
         _requestUsage = requests.AnalyticsRequests.ToDictionary(item => item, ReadObservedUsage);
         TrendMetricOptions = BuildUsageMetricDefinitions();
         UserShares = BuildUserShares();
@@ -269,8 +279,8 @@ public sealed class InsightsProjection
             return Array.Empty<UserTrendSeries>();
         }
 
-        var bucketSize = TimeSpan.FromSeconds(5);
-        var totalWindow = TimeSpan.FromHours(1);
+        var bucketSize = _userBucketSize;
+        var totalWindow = _window;
         var endTicks = _publishedUtc.UtcTicks - (_publishedUtc.UtcTicks % bucketSize.Ticks);
         var endBucket = new DateTimeOffset(endTicks, TimeSpan.Zero);
         var bucketCount = (int)(totalWindow.Ticks / bucketSize.Ticks) + 1;
@@ -360,8 +370,8 @@ public sealed class InsightsProjection
             return Array.Empty<UsageTrendPoint>();
         }
 
-        var bucketSize = TimeSpan.FromMinutes(1);
-        var totalWindow = TimeSpan.FromHours(1);
+        var bucketSize = _usageBucketSize;
+        var totalWindow = _window;
         var endTicks = _publishedUtc.UtcTicks - (_publishedUtc.UtcTicks % bucketSize.Ticks);
         var endBucket = new DateTimeOffset(endTicks, TimeSpan.Zero);
         var bucketCount = (int)(totalWindow.Ticks / bucketSize.Ticks) + 1;
@@ -437,6 +447,12 @@ public sealed class InsightsProjection
             })
             .ToArray();
 
+        // Longer windows show the whole window; only the one-hour view narrows to recent activity.
+        if (_window > TimeSpan.FromHours(1))
+        {
+            return trendPoints;
+        }
+
         var oldestActivityIndex = Array.FindIndex(trendPoints, point => point.Calls > 0);
         var activityAgeInMinutes = oldestActivityIndex < 0
             ? 0
@@ -461,6 +477,13 @@ public sealed class InsightsProjection
         if (UsageTrendPoints.Count == 0)
         {
             return string.Empty;
+        }
+
+        if (_window > TimeSpan.FromHours(1))
+        {
+            return _window >= TimeSpan.FromDays(2)
+                ? $"Window: Last {_window.TotalDays:0} days data"
+                : $"Window: Last {_window.TotalHours:0} hours data";
         }
 
         return UsageTrendPoints.Count switch
@@ -516,7 +539,7 @@ public sealed class InsightsProjection
 
             slots.Add(new TrendSlot(
                 slotPoints[0].TimestampUtc,
-                slotPoints[^1].TimestampUtc.AddMinutes(1),
+                slotPoints[^1].TimestampUtc.Add(_usageBucketSize),
                 slotPoints.Sum(point => point.Calls),
                 usage,
                 userCalls));
@@ -565,33 +588,6 @@ public sealed class InsightsProjection
         }
 
         return string.Join(" ", points);
-    }
-
-    private static DateTimeOffset? ResolveRequestTimestampUtc(MultiRequestStatusItem item)
-    {
-        if (item.FinalizedAtUtc is { } finalized)
-        {
-            return finalized.ToUniversalTime();
-        }
-
-        if (item.EnqueuedAtUtc is { } enqueued)
-        {
-            return enqueued.ToUniversalTime();
-        }
-
-        var dateText = ExtractHeaderValue(item.ResponseHeadersText, "Date")
-            ?? ExtractHeaderValue(item.ResponseHeadersText, "Timestamp")
-            ?? ExtractHeaderValue(item.ResponseHeadersText, "Request-Date")
-            ?? ExtractHeaderValue(item.RequestHeadersText, "Date")
-            ?? ExtractHeaderValue(item.RequestHeadersText, "Timestamp")
-            ?? ExtractHeaderValue(item.RequestHeadersText, "Request-Date");
-
-        if (DateTimeOffset.TryParse(dateText, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed))
-        {
-            return parsed.ToUniversalTime();
-        }
-
-        return null;
     }
 
     public sealed record UserShareRow(
