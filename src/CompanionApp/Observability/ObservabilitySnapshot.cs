@@ -15,6 +15,8 @@ public sealed record ObservabilitySnapshot {
     public DateTimeOffset WindowEndUtc { get; init; }
     public bool IsReplay { get; init; }
     public bool RetentionTruncated { get; init; }
+    /// <summary>Display names for validated caller application IDs, applied when projections group requests by application.</summary>
+    public ApplicationNames ApplicationNames { get; init; } = ApplicationNames.Empty;
     public ObservabilityMonitorSnapshot Monitor { get; init; } = new();
     public ImmutableArray<ProxyMetricsCatalog.ScopeOption> Scopes { get; init; } = [];
     public ImmutableDictionary<string, ImmutableArray<ProxyMetricsCatalog.MetricGroupSnapshot>> MetricGroupsByScope { get; init; } =

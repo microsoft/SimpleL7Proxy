@@ -47,7 +47,8 @@ public sealed class ObservabilityProjectionCache
                     _insights.Clear();
                 }
 
-                projection = new(_analyticsSnapshot, _publication.Monitor, _sourceRequests, _publication.Scopes, scope, environment, user, model, application);
+                projection = new(_analyticsSnapshot, _publication.Monitor, _sourceRequests, _publication.Scopes, scope, environment, user, model, application,
+                    _publication.ApplicationNames);
                 _requests.Add(key, projection);
             }
 

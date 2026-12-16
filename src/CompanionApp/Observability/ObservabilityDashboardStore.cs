@@ -11,6 +11,7 @@ public sealed class ObservabilityDashboardStore : BackgroundService {
     private readonly ProxyMetricsCatalog _catalog;
     private readonly TimeProvider _timeProvider;
     private readonly TimeSpan _refreshInterval;
+    private readonly ApplicationNames _applicationNames;
     private readonly ConditionalWeakTable<MultiRequestStatusItem, UsageCache> _usage = new();
     private ObservabilitySnapshot _snapshot = new();
     private long _version;
@@ -20,11 +21,13 @@ public sealed class ObservabilityDashboardStore : BackgroundService {
         EventHubMonitorStore monitor,
         ProxyMetricsCatalog catalog,
         IOptions<EventHubMonitorOptions> options,
-        TimeProvider? timeProvider = null) {
+        TimeProvider? timeProvider = null,
+        ApplicationNames? applicationNames = null) {
         _monitor = monitor;
         _catalog = catalog;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _refreshInterval = TimeSpan.FromSeconds(options.Value.RefreshSeconds < 1 ? 5 : options.Value.RefreshSeconds);
+        _applicationNames = applicationNames ?? ApplicationNames.Empty;
     }
 
     /// <summary>Signals that circuits can read a new immutable publication.</summary>
@@ -62,6 +65,7 @@ public sealed class ObservabilityDashboardStore : BackgroundService {
                 WindowEndUtc = now,
                 IsReplay = _monitor.DisableRequestAging,
                 RetentionTruncated = catalog.RetentionTruncated,
+                ApplicationNames = _applicationNames,
                 Monitor = new ObservabilityMonitorSnapshot {
                     TimestampUtc = monitor.TimestampUtc,
                     LastDataUtc = monitor.LastDataUtc,

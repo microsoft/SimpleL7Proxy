@@ -18,10 +18,12 @@ public sealed class ObservabilityRequestProjection
     private readonly string SelectedUserFilter;
     private readonly string SelectedModelFilter;
     private readonly string SelectedApplicationFilter;
+    private readonly ApplicationNames _applicationNames;
     private const bool IsConnected = true;
 
-    internal ObservabilityRequestProjection(MonitorSnapshot snapshot, ObservabilityMonitorSnapshot frozenSnapshot, IReadOnlyDictionary<MultiRequestStatusItem, ObservedRequestSnapshot> sourceRequests, IReadOnlyList<ProxyMetricsCatalog.ScopeOption> scopes, string scopeId, string environment, string user, string model, string application)
+    internal ObservabilityRequestProjection(MonitorSnapshot snapshot, ObservabilityMonitorSnapshot frozenSnapshot, IReadOnlyDictionary<MultiRequestStatusItem, ObservedRequestSnapshot> sourceRequests, IReadOnlyList<ProxyMetricsCatalog.ScopeOption> scopes, string scopeId, string environment, string user, string model, string application, ApplicationNames? applicationNames = null)
     {
+        _applicationNames = applicationNames ?? ApplicationNames.Empty;
         _snapshot = snapshot;
         Snapshot = frozenSnapshot;
         _sourceRequests = sourceRequests;
@@ -66,11 +68,12 @@ public sealed class ObservabilityRequestProjection
     public IReadOnlyList<ApplicationCount> SuccessfulApplications { get; }
     public IReadOnlyList<ApplicationCount> FailedApplications { get; }
 
-    private static string? ResolveApplication(MultiRequestStatusItem item)
+    // Groups and filters by the configured display name, falling back to the validated caller app ID.
+    private string? ResolveApplication(MultiRequestStatusItem item)
     {
         var value = FirstPhaseValue(item.Phases, "ValidatedCallerAppId")
             ?? ExtractHeaderValue(item.RequestHeadersText, "ValidatedCallerAppId");
-        return Guid.TryParse(value, out var caller) && caller != Guid.Empty ? caller.ToString("D") : null;
+        return _applicationNames.Label(value);
     }
 
     /// <summary>Returns the proxy's route label for a request, used to name requests that record no model.</summary>

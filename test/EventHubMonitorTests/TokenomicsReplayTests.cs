@@ -7,6 +7,7 @@ using System.Text.Json;
 using CompanionApp.Components.Shared;
 using CompanionApp.Components.Shared.EventHub;
 using CompanionApp.Tokenomics;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -1177,11 +1178,56 @@ public sealed class TokenomicsReplayTests {
         }));
     }
 
-    private async Task<(TokenomicsDashboardStore Store, TokenomicsEventReplay Replay)> ReplayAsync(IEnumerable<string> records) {
+    [TestMethod]
+    public async Task Workloads_FallBackToNamedAppThenRouteWhenWorkloadAndTenantAreAbsent() {
+        var named = Guid.NewGuid().ToString("D");
+        var unnamed = Guid.NewGuid().ToString("D");
+        var names = new ApplicationNames([new(named.ToUpperInvariant(), " Contoso Portal ")]);
+        string Untenanted(string mid, Action<Dictionary<string, string>> edit) =>
+            Edited(Event(mid, "RequestOutcome"), fields => { fields.Remove("Tenant"); fields.Remove("UserId"); edit(fields); });
+        var (store, replay) = await ReplayAsync([
+            Untenanted("named-app", fields => { fields["ValidatedCallerAppId"] = named; fields["MatchedRoute"] = "Path_contoso"; }),
+            Untenanted("unnamed-app", fields => fields["ValidatedCallerAppId"] = unnamed),
+            Untenanted("route-only", fields => fields["MatchedRoute"] = "Path_fabrikam"),
+            Event("tenant-call", "RequestOutcome")
+        ], names);
+        using (store)
+        using (replay) {
+            var snapshot = store.GetSnapshot();
+            CollectionAssert.AreEquivalent(new[] { "All workloads", "Contoso Portal", unnamed, "Path_fabrikam", "tenant" }, snapshot.Tenants.ToArray());
+            CollectionAssert.AreEquivalent(new[] { "Contoso Portal", unnamed }, snapshot.Applications.Select(app => app.Name).ToArray(),
+                "Applications list validated apps only, by configured name or ID.");
+            CollectionAssert.AreEquivalent(new[] { "Contoso Portal", unnamed, "Path_fabrikam", "tenant" }, snapshot.TenantSpend.Select(tenant => tenant.Name).ToArray());
+            var filtered = store.GetSnapshot(TokenomicsPeriod.Monthly, tenantFilter: "Contoso Portal");
+            Assert.AreEqual("named-app", filtered.RoutingEvents.Select(fields => fields["MID"]).Distinct().Single());
+        }
+    }
+
+    [TestMethod]
+    public void ApplicationNames_ReadGuidKeysAndIgnoreUnusableEntries() {
+        var app = Guid.NewGuid();
+        var configuration = new Microsoft.Extensions.Configuration.ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> {
+            [$"{ApplicationNames.SectionName}:{app:D}"] = "Contoso Portal",
+            [$"{ApplicationNames.SectionName}:not-a-guid"] = "Ignored",
+            [$"{ApplicationNames.SectionName}:{Guid.NewGuid():D}"] = " ",
+            [$"{ApplicationNames.SectionName}:{Guid.Empty:D}"] = "Ignored"
+        }).Build();
+        var names = ApplicationNames.FromConfiguration(configuration);
+        Assert.AreEqual(1, names.Count);
+        Assert.AreEqual("Contoso Portal", names.Label(app.ToString("N").ToUpperInvariant()));
+        var other = Guid.NewGuid();
+        Assert.AreEqual(other.ToString("D"), names.Label(other.ToString("N")), "Unnamed IDs fall back to the normalized ID.");
+        Assert.IsNull(names.Label("not-a-guid"));
+        Assert.IsNull(names.Label(Guid.Empty.ToString()));
+        Assert.IsNull(names.Label(null));
+    }
+
+    private async Task<(TokenomicsDashboardStore Store, TokenomicsEventReplay Replay)> ReplayAsync(IEnumerable<string> records,
+        ApplicationNames? applicationNames = null) {
         var store = new TokenomicsDashboardStore();
         var clock = new ReplayClock();
         var replay = new TokenomicsEventReplay(TokenomicsReplayOptions.Parse(["--run", "events", WriteFile(string.Join("\n", records))]),
-            store, NullLogger<TokenomicsEventReplay>.Instance, clock);
+            store, NullLogger<TokenomicsEventReplay>.Instance, clock, applicationNames: applicationNames);
         await replay.StartAsync(CancellationToken.None);
         await WaitUntil(() => clock.HasTimer);
         clock.AdvanceSecond();

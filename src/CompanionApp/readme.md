@@ -129,6 +129,20 @@ Only the fields for the selected backend are used. Blob Storage and Cosmos DB au
 
 See [Event Hub setup](testing.md#event-hub-setup-for-eventhub-monitor-and-insights) for the required permissions, authentication choices, and live-telemetry checks.
 
+### Application names
+
+`ApplicationNames` maps validated caller application (client) IDs to display names. **Tokenomics**, **EventHub Monitor**, and **Insights** show the name wherever they would show the ID; unnamed IDs still appear as the ID. Add one key per application, for example the environment variable `CompanionApp__ApplicationNames__00000000-0000-0000-0000-000000000001=Contoso Portal`, or in JSON:
+
+```json
+"ApplicationNames": {
+	"00000000-0000-0000-0000-000000000001": "Contoso Portal"
+}
+```
+
+- Default: empty, so every view shows application IDs.
+- Keys must be application IDs; entries with any other key or an empty name are ignored and logged as a warning at startup.
+- IDs that share a name are grouped together. Names are read at startup; restart CompanionApp after changing them.
+
 ### Sign in for Azure workflows
 
 If your workflow accesses Azure, sign in locally before you start CompanionApp:
@@ -171,7 +185,7 @@ dotnet run -- --uionly --run events /absolute/path/tokenomics-summary-events.ndj
 
 The whole file is validated before startup. Replay replaces synthetic data immediately, applies ten events each second (a smaller final batch is allowed), and stops at EOF without looping. The final dashboard remains available at `/tokenomics`; stopping the app cancels replay safely. Events are not published to Azure. `--uionly` is optional and independently skips App Configuration startup access.
 
-Both sources use the same validation and aggregation rules. Every view labels a record's model the same way: `EffectiveModel`, then `Model`, then `RequestedModel`; policy decisions use `ModelAfter`, then `ModelBefore` first. A record that names no model appears as `(no model) · <MatchedRoute>`, or `(no model)` when no route was recorded; EventHub Monitor endpoint cards use the same label. Request counts use distinct `MID` values; success rate uses HTTP outcomes only. Policy Actions counts recorded policy decisions, including None and Bypass; 429 Throttles counts distinct requests with a throttle decision or HTTP 429. Cached input is a subset of input, not additional tokens. Spend uses the current App Configuration label's saved `Warm:Tokenomics:Options` model prices: non-cached input, cached input, and output tokens use their corresponding USD-per-token rates, and unlisted models are excluded. Spend remains unavailable when the current label has no valid model prices. Quota bars compare the selected period's token usage with `HourlyTokenLimit`, `DailyTokenLimit`, or `MonthlyTokenLimit` from those same saved settings. A missing or nonpositive period limit leaves quota unavailable. Events contain no previous-period data, so percentage changes are omitted. File replay does not start the Event Hub reader. UI-only mode and unconfigured or disabled readers retain synthetic Tokenomics updates when no file replay or local import is active.
+Both sources use the same validation and aggregation rules. Every view labels a record's model the same way: `EffectiveModel`, then `Model`, then `RequestedModel`; policy decisions use `ModelAfter`, then `ModelBefore` first. A record that names no model appears as `(no model) · <MatchedRoute>`, or `(no model)` when no route was recorded; EventHub Monitor endpoint cards use the same label. The **Workload** filter and **Spend by Workload** use each summary's `Workload`, then `Tenant`; when both are absent, they group by the validated caller application (shown by its configured name) and then by `MatchedRoute`. **Applications** lists validated caller applications only. Request counts use distinct `MID` values; success rate uses HTTP outcomes only. Policy Actions counts recorded policy decisions, including None and Bypass; 429 Throttles counts distinct requests with a throttle decision or HTTP 429. Cached input is a subset of input, not additional tokens. Spend uses the current App Configuration label's saved `Warm:Tokenomics:Options` model prices: non-cached input, cached input, and output tokens use their corresponding USD-per-token rates, and unlisted models are excluded. Spend remains unavailable when the current label has no valid model prices. Quota bars compare the selected period's token usage with `HourlyTokenLimit`, `DailyTokenLimit`, or `MonthlyTokenLimit` from those same saved settings. A missing or nonpositive period limit leaves quota unavailable. Events contain no previous-period data, so percentage changes are omitted. File replay does not start the Event Hub reader. UI-only mode and unconfigured or disabled readers retain synthetic Tokenomics updates when no file replay or local import is active.
 
 Open the URL shown in the terminal. The included launch profiles use:
 

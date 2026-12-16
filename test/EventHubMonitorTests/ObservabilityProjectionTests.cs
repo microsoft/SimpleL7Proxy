@@ -35,6 +35,22 @@ public sealed class ObservabilityProjectionTests {
     }
 
     [TestMethod]
+    public void Applications_ShowConfiguredNamesAndFilterByName() {
+        var named = Guid.NewGuid().ToString("D");
+        var unnamed = Guid.NewGuid().ToString("D");
+        var publication = CreatePublication(
+            Request(1, "", "", 200, "/one") with { RequestHeadersText = $"POST /one\nValidatedCallerAppId: {named}", UserId = null },
+            Request(2, "", "", 200, "/two") with { RequestHeadersText = $"POST /two\nValidatedCallerAppId: {unnamed}", UserId = null })
+            with { ApplicationNames = new ApplicationNames([new(named, "Contoso Portal")]) };
+        var cache = ObservabilityProjectionCache.For(publication);
+        var all = cache.GetRequests("all", "All envs", "All users", "All models");
+        CollectionAssert.AreEquivalent(new[] { "All applications", "Contoso Portal", unnamed }, all.ApplicationFilterOptions.ToArray());
+        CollectionAssert.AreEquivalent(new[] { "Contoso Portal", unnamed }, all.SuccessfulApplications.Select(app => app.Application).ToArray());
+        var filtered = cache.GetRequests("all", "All envs", "All users", "All models", "Contoso Portal");
+        Assert.AreEqual(1, filtered.FilteredRequests.Single().RequestNumber);
+    }
+
+    [TestMethod]
     public async Task Paths_UseMatchedRouteFromEnqueuePhaseWithoutRawPath() {
         var mid = Guid.NewGuid().ToString("N");
         var file = Path.GetTempFileName();

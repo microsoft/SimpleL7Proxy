@@ -436,6 +436,8 @@ internal static partial class Program
         builder.Services.AddSingleton<ChatHistoryStore>();
         builder.Services.AddSingleton<ChatConversationStore>();
         builder.Services.AddSingleton<EventHubMonitorStore>();
+        builder.Services.AddSingleton(services => ApplicationNames.FromConfiguration(
+            builder.Configuration, services.GetRequiredService<ILogger<ApplicationNames>>()));
 
         TokenomicsStartup.ConfigureServices(builder, replayOptions, uiOnly);
         builder.Services.AddSingleton<CompanionApp.Observability.ObservabilityDashboardStore>();

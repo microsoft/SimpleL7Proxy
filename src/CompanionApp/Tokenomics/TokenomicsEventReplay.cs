@@ -13,6 +13,7 @@ public sealed class TokenomicsEventReplay : BackgroundService {
     private readonly ILogger<TokenomicsEventReplay> _logger;
     private readonly TimeProvider _timeProvider;
     private readonly AppConfigurationScaffoldService? _appConfiguration;
+    private readonly ApplicationNames _applicationNames;
     private readonly List<ImmutableDictionary<string, string>> _received = [];
     private int _position;
     private readonly object _ingestionLock = new();
@@ -25,12 +26,13 @@ public sealed class TokenomicsEventReplay : BackgroundService {
     /// <summary>Disables synthetic data before file replay; live reading initializes it when the reader starts.</summary>
     public TokenomicsEventReplay(TokenomicsReplayOptions options, TokenomicsDashboardStore store,
         ILogger<TokenomicsEventReplay> logger, TimeProvider? timeProvider = null,
-        AppConfigurationScaffoldService? appConfiguration = null) {
+        AppConfigurationScaffoldService? appConfiguration = null, ApplicationNames? applicationNames = null) {
         _options = options;
         _store = store;
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _appConfiguration = appConfiguration;
+        _applicationNames = applicationNames ?? ApplicationNames.Empty;
         if (_options.FileName is not null) UpdateStore();
     }
 
@@ -192,9 +194,18 @@ public sealed class TokenomicsEventReplay : BackgroundService {
             TokenomicsPeriod.Monthly => windowStart!.Value.AddMonths(1),
             _ => null
         };
-        IReadOnlyList<ImmutableDictionary<string, string>> summaries = _received.Select(fields =>
-            fields.ContainsKey("Workload") || !fields.TryGetValue("Tenant", out var workload)
-                ? fields : fields.SetItem("Workload", workload)).ToArray();
+        string? Application(IReadOnlyDictionary<string, string> fields) =>
+            _applicationNames.Label(fields.GetValueOrDefault("ValidatedCallerAppId"));
+        // Without Workload or Tenant, group by the validated caller app (shown by name), else by the matched route.
+        ImmutableDictionary<string, string> WithWorkload(ImmutableDictionary<string, string> fields) {
+            if (!string.IsNullOrWhiteSpace(fields.GetValueOrDefault("Workload"))) return fields;
+            var workload = fields.GetValueOrDefault("Tenant") is { } tenant && !string.IsNullOrWhiteSpace(tenant)
+                ? tenant
+                : Application(fields)
+                    ?? (string.IsNullOrWhiteSpace(fields.GetValueOrDefault("MatchedRoute")) ? null : fields["MatchedRoute"]);
+            return workload is null ? fields : fields.SetItem("Workload", workload);
+        }
+        IReadOnlyList<ImmutableDictionary<string, string>> summaries = _received.Select(WithWorkload).ToArray();
         if (windowStart is { } startUtc && windowEnd is { } endUtc) {
             summaries = summaries.Where(fields =>
                 DateTimeOffset.TryParse(fields.GetValueOrDefault("TimestampUtc"), culture,
@@ -207,8 +218,6 @@ public sealed class TokenomicsEventReplay : BackgroundService {
             string.IsNullOrWhiteSpace(fields.GetValueOrDefault(key)) ? "(unknown)" : fields[key];
         string Model(IReadOnlyDictionary<string, string> fields) => TokenomicsModelResolver.Label(fields);
         bool HasUsage(IReadOnlyDictionary<string, string> fields) => TokenomicsReplayOptions.HasCompleteUsage(fields);
-        string? Application(IReadOnlyDictionary<string, string> fields) =>
-            Guid.TryParse(fields.GetValueOrDefault("ValidatedCallerAppId"), out var app) && app != Guid.Empty ? app.ToString("D") : null;
         string Number(double value) => value.ToString("N0", culture);
         DateTimeOffset? Timestamp(IReadOnlyDictionary<string, string> fields) =>
             DateTimeOffset.TryParse(fields.GetValueOrDefault("TimestampUtc"), culture,
