@@ -22,12 +22,12 @@ else
     </div>
     <span class="small text-muted text-nowrap" role="status">@ResultSummary</span>
     <label class="tokenomics-per-million">
-        <input class="form-check-input" type="checkbox" checked="@CostsPerMillion" @onchange="OnCostsPerMillionChanged" />
+        <input data-config-view class="form-check-input" type="checkbox" checked="@CostsPerMillion" @onchange="OnCostsPerMillionChanged" />
         <span>per million tokens</span>
     </label>
     <label class="tokenomics-page-size">
         <span>Rows</span>
-        <select class="form-select form-select-sm" value="@PageSize" @onchange="OnPageSizeChanged">
+        <select data-config-view class="form-select form-select-sm" value="@PageSize" @onchange="OnPageSizeChanged">
             <option value="25">25</option>
             <option value="50">50</option>
             <option value="100">100</option>
@@ -46,7 +46,7 @@ else if (FilteredCount == 0)
 {
     <div class="tokenomics-model-empty">
         <p class="small text-muted mb-0">No models match "@Search".</p>
-        <button class="btn btn-sm btn-outline-secondary" type="button" @onclick="OnClearSearch">Clear search</button>
+        <button data-config-view class="btn btn-sm btn-outline-secondary" type="button" @onclick="OnClearSearch">Clear search</button>
     </div>
 }
 else
@@ -120,19 +120,19 @@ else
     <nav class="tokenomics-model-pagination" aria-label="Model costs pages">
         <span class="small text-muted">Page @Page of @PageCount</span>
         <div class="btn-group" role="group" aria-label="Pagination controls">
-            <button class="btn btn-sm btn-outline-secondary" type="button" title="First page" aria-label="First page"
+            <button data-config-view class="btn btn-sm btn-outline-secondary" type="button" title="First page" aria-label="First page"
                     disabled="@(Page == 1)" @onclick="() => OnPageChanged.InvokeAsync(1)">
                 <span class="bi bi-chevron-bar-left" aria-hidden="true"></span>
             </button>
-            <button class="btn btn-sm btn-outline-secondary" type="button" title="Previous page" aria-label="Previous page"
+            <button data-config-view class="btn btn-sm btn-outline-secondary" type="button" title="Previous page" aria-label="Previous page"
                     disabled="@(Page == 1)" @onclick="() => OnPageChanged.InvokeAsync(Page - 1)">
                 <span class="bi bi-chevron-left" aria-hidden="true"></span>
             </button>
-            <button class="btn btn-sm btn-outline-secondary" type="button" title="Next page" aria-label="Next page"
+            <button data-config-view class="btn btn-sm btn-outline-secondary" type="button" title="Next page" aria-label="Next page"
                     disabled="@(Page == PageCount)" @onclick="() => OnPageChanged.InvokeAsync(Page + 1)">
                 <span class="bi bi-chevron-right" aria-hidden="true"></span>
             </button>
-            <button class="btn btn-sm btn-outline-secondary" type="button" title="Last page" aria-label="Last page"
+            <button data-config-view class="btn btn-sm btn-outline-secondary" type="button" title="Last page" aria-label="Last page"
                     disabled="@(Page == PageCount)" @onclick="() => OnPageChanged.InvokeAsync(PageCount)">
                 <span class="bi bi-chevron-bar-right" aria-hidden="true"></span>
             </button>

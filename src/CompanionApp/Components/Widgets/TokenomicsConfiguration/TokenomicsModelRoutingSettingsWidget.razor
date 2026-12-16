@@ -52,7 +52,7 @@ else
                         <div class="tokenomics-routing-search">
                             <span class="bi bi-search" aria-hidden="true"></span>
                             <label class="visually-hidden" for="tokenomics-routing-model-search">Search models</label>
-                            <input id="tokenomics-routing-model-search" class="form-control form-control-sm" placeholder="Search models..."
+                            <input data-config-view id="tokenomics-routing-model-search" class="form-control form-control-sm" placeholder="Search models..."
                                    @bind:get="_modelSearch" @bind:set="@(value => SetModelSearch(new ChangeEventArgs { Value = value }))" @bind:event="oninput" />
                         </div>
                         <div class="tokenomics-routing-model-list" role="listbox" aria-label="Models">
@@ -86,11 +86,11 @@ else
                         <div class="tokenomics-routing-search">
                             <span class="bi bi-search" aria-hidden="true"></span>
                             <label class="visually-hidden" for="tokenomics-routing-api-search">Search hosts</label>
-                            <input id="tokenomics-routing-api-search" class="form-control form-control-sm" placeholder="Search hosts..."
+                            <input data-config-view id="tokenomics-routing-api-search" class="form-control form-control-sm" placeholder="Search hosts..."
                                    @bind:get="_apiSearch" @bind:set="@(value => SetApiSearch(new ChangeEventArgs { Value = value }))" @bind:event="oninput" />
                         </div>
                         <label class="d-flex align-items-center gap-2 small mx-3 mb-2">
-                            <input class="form-check-input m-0" type="checkbox" @bind="_showDisabledHosts" />
+                            <input data-config-view class="form-check-input m-0" type="checkbox" @bind="_showDisabledHosts" />
                             Show disabled hosts
                         </label>
                         <div class="tokenomics-routing-model-list" role="listbox" aria-label="Hosts">
@@ -144,7 +144,7 @@ else
                             <span><strong>APIs are enabled automatically when a host is selected.</strong> Switch to the API Mapping tab to override path handling.</span>
                         </div>
                         <label class="d-flex align-items-center gap-2 small mx-3 mb-2">
-                            <input class="form-check-input m-0" type="checkbox" @bind="_showDisabledHosts" />
+                            <input data-config-view class="form-check-input m-0" type="checkbox" @bind="_showDisabledHosts" />
                             Show disabled hosts
                         </label>
                         @if (visibleModelHosts.Count == 0)

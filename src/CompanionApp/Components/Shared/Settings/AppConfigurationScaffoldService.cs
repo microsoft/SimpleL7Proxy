@@ -49,6 +49,9 @@ public sealed class AppConfigurationScaffoldService
     private readonly DefaultAzureCredential _defaultCredential;
     private ConfigurationClient? _cachedClient;
     private Uri? _cachedEndpoint;
+    // Endpoint → whether CompanionApp's identity can write, from the check made after the first successful download.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> _writeAccess = new(StringComparer.OrdinalIgnoreCase);
+    private const string WriteCheckKeyPrefix = "companion-write-check/";
 
     public IReadOnlyList<AppConfigurationScaffoldSetting>? CachedSettings { get; private set; }
 
@@ -68,17 +71,20 @@ public sealed class AppConfigurationScaffoldService
     public bool LastLoadFromDisk { get; private set; }
 
     private readonly IHostEnvironment _environment;
+    private readonly ConfigurationClientOptions? _clientOptions;
 
     public AppConfigurationScaffoldService(
         IOptions<CompanionAppOptions> options,
         ILogger<AppConfigurationScaffoldService> logger,
         DefaultAzureCredential defaultCredential,
-        IHostEnvironment environment)
+        IHostEnvironment environment,
+        ConfigurationClientOptions? clientOptions = null)
     {
         _options = options.Value;
         _logger = logger;
         _defaultCredential = defaultCredential;
         _environment = environment;
+        _clientOptions = clientOptions;
     }
 
     public string DefaultEndpoint => _options.AppConfigurationEndpoint;
@@ -90,6 +96,23 @@ public sealed class AppConfigurationScaffoldService
     public string HostFieldsDocUrl => _options.Hosts.FieldsDocUrl;
 
     public IReadOnlyList<string> HostListColumns => _options.Hosts.ListColumns;
+
+    /// <summary>True when <c>CompanionApp:AppConfiguration:ReadOnly</c> opens every label read-only.</summary>
+    public bool ReadOnlyConfigured => _options.AppConfiguration.ReadOnly;
+
+    /// <summary>True when labels from <paramref name="endpoint"/> open read-only: configured, or the identity cannot write.</summary>
+    public bool IsReadOnly(string? endpoint) => ReadOnlyConfigured || IsWriteDenied(endpoint);
+
+    /// <summary>True when the write check found that CompanionApp's identity cannot write to the store.</summary>
+    public bool IsWriteDenied(string? endpoint) =>
+        !string.IsNullOrWhiteSpace(endpoint) && _writeAccess.TryGetValue(endpoint.Trim(), out var canWrite) && !canWrite;
+
+    /// <summary>Explains why labels from <paramref name="endpoint"/> are read-only, or returns an empty string.</summary>
+    public string ReadOnlyReason(string? endpoint) => ReadOnlyConfigured
+        ? "CompanionApp:AppConfiguration:ReadOnly is true."
+        : IsWriteDenied(endpoint)
+            ? "CompanionApp's identity cannot write to this App Configuration store; publishing requires App Configuration Data Owner."
+            : string.Empty;
 
     public int ApplyProxyDefaults(IReadOnlyCollection<AppConfigurationScaffoldSetting> settings)
     {
@@ -158,6 +181,30 @@ public sealed class AppConfigurationScaffoldService
         return drafts;
     }
 
+    /// <summary>
+    /// Adds the Tokenomics keys <paramref name="labelSettings"/> lack, with proxy defaults. A writable label gets them as
+    /// new drafts, so labels that predate Tokenomics gain them through the normal Update flow. A read-only label gets them
+    /// as unchanged values: the editor shows the effective defaults and nothing is staged.
+    /// </summary>
+    public IReadOnlyList<AppConfigurationScaffoldSetting> CreateMissingTokenomicsSettings(
+        string? endpoint,
+        string label,
+        IReadOnlyCollection<AppConfigurationScaffoldSetting> labelSettings)
+    {
+        var existingKeys = labelSettings
+            .Select(setting => setting.Key)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var missing = CreateLabelDraft(label)
+            .Where(setting => string.Equals(setting.Section, "Tokenomics", StringComparison.OrdinalIgnoreCase)
+                && existingKeys.Add(setting.Key));
+        return IsReadOnly(endpoint)
+            ? missing
+                .Select(setting => new AppConfigurationScaffoldSetting(
+                    setting.Key, setting.Mode, setting.Section, setting.Name, setting.Label, setting.DraftValue))
+                .ToList()
+            : missing.ToList();
+    }
+
     public async Task<IReadOnlyList<AppConfigurationScaffoldSetting>> LoadAsync(
         string endpoint,
         CancellationToken cancellationToken = default)
@@ -191,10 +238,16 @@ public sealed class AppConfigurationScaffoldService
             var endpointUri = ParseEndpoint(endpoint);
             var client = GetClient(endpointUri);
             settings = await DownloadAsync(endpoint, endpointUri, client, cancellationToken);
+            if (!ReadOnlyConfigured)
+            {
+                await CheckWriteAccessAsync(endpoint, endpointUri, client, cancellationToken);
+            }
         }
 
+        // Read-only labels stage nothing, so the cleanup below waits for a writable identity.
         foreach (var setting in settings.Where(setting =>
-            string.Equals(setting.Label, DefaultLabel, StringComparison.Ordinal)
+            !IsReadOnly(endpoint)
+            && string.Equals(setting.Label, DefaultLabel, StringComparison.Ordinal)
             && string.Equals(setting.Key, "Warm:Tokenomics:Options", StringComparison.OrdinalIgnoreCase)))
         {
             var options = new TokenomicsSettings();
@@ -218,6 +271,11 @@ public sealed class AppConfigurationScaffoldService
         CancellationToken cancellationToken = default,
         bool createLabel = false)
     {
+        if (IsReadOnly(endpoint))
+        {
+            throw new InvalidOperationException($"App Configuration is read-only: {ReadOnlyReason(endpoint)}");
+        }
+
         var endpointUri = ParseEndpoint(endpoint);
         var client = GetClient(endpointUri);
         if (createLabel)
@@ -312,6 +370,7 @@ public sealed class AppConfigurationScaffoldService
             }
             catch (Exception exception)
             {
+                RecordWriteFailure(endpoint, exception);
                 _logger.LogError(
                     exception,
                     "Failed writing App Configuration key {Key} for label {Label} at {Endpoint}; CreateLabel={CreateLabel}",
@@ -336,6 +395,7 @@ public sealed class AppConfigurationScaffoldService
         }
         catch (Exception exception)
         {
+            RecordWriteFailure(endpoint, exception);
             _logger.LogError(
                 exception,
                 "Failed writing App Configuration key Warm:Sentinel for label {Label} at {Endpoint}; CreateLabel={CreateLabel}",
@@ -544,6 +604,65 @@ public sealed class AppConfigurationScaffoldService
         }
     }
 
+    /// <summary>
+    /// Checks once per endpoint whether CompanionApp's identity can write, without writing. The check sends a
+    /// conditional set (<c>If-Match: *</c>) for a random key that does not exist: the store answers 412 when the
+    /// identity may write and 403 when it may not. Other answers leave the result unknown and the check repeats on
+    /// the next load.
+    /// </summary>
+    private async Task CheckWriteAccessAsync(
+        string endpoint,
+        Uri endpointUri,
+        ConfigurationClient client,
+        CancellationToken cancellationToken)
+    {
+        var endpointKey = endpoint.Trim();
+        if (_writeAccess.ContainsKey(endpointKey))
+        {
+            return;
+        }
+
+        var probe = ConfigurationModelFactory.ConfigurationSetting(
+            WriteCheckKeyPrefix + Guid.NewGuid().ToString("N"),
+            string.Empty,
+            label: null,
+            contentType: null,
+            eTag: Azure.ETag.All,
+            lastModified: null,
+            isReadOnly: null);
+        try
+        {
+            await client.SetConfigurationSettingAsync(probe, onlyIfUnchanged: true, cancellationToken);
+            // The store should refuse a conditional set on a missing key; remove the key if it was created anyway.
+            _writeAccess[endpointKey] = true;
+            _logger.LogWarning("App Configuration write check created {Key} at {Endpoint}; deleting it", probe.Key, endpointUri.Host);
+            await client.DeleteConfigurationSettingAsync(probe.Key, label: null, cancellationToken);
+        }
+        catch (Azure.RequestFailedException exception) when (exception.Status == 412)
+        {
+            _writeAccess[endpointKey] = true;
+            _logger.LogInformation("App Configuration write check at {Endpoint}: writable", endpointUri.Host);
+        }
+        catch (Azure.RequestFailedException exception) when (exception.Status == 403)
+        {
+            _writeAccess[endpointKey] = false;
+            _logger.LogWarning("App Configuration write check at {Endpoint}: write denied; labels open read-only", endpointUri.Host);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            _logger.LogWarning(exception, "App Configuration write check at {Endpoint} was inconclusive; editing stays available", endpointUri.Host);
+        }
+    }
+
+    /// <summary>Records a write the store refused with 403, so the editor turns read-only.</summary>
+    private void RecordWriteFailure(string endpoint, Exception exception)
+    {
+        if (exception is Azure.RequestFailedException { Status: 403 })
+        {
+            _writeAccess[endpoint.Trim()] = false;
+        }
+    }
+
     private static Uri ParseEndpoint(string endpoint)
     {
         if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var endpointUri)
@@ -562,7 +681,7 @@ public sealed class AppConfigurationScaffoldService
             return _cachedClient;
         }
 
-        var clientOptions = new ConfigurationClientOptions();
+        var clientOptions = _clientOptions ?? new ConfigurationClientOptions();
         clientOptions.Diagnostics.IsDistributedTracingEnabled = false;
         clientOptions.Diagnostics.IsLoggingEnabled = false;
 

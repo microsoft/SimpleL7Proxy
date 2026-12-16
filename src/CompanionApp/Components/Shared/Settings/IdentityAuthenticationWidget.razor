@@ -81,7 +81,7 @@ var overviewRequireProfile = bool.TryParse(overviewRequireProfileSetting?.DraftV
                                                @bind:get="overviewPrimaryKeySetting.DraftValue"
                                                @bind:set="@(value => SetSettingValueAsync(overviewPrimaryKeySetting, value))"
                                                @bind:event="oninput" />
-                                        <button class="btn btn-outline-secondary" type="button"
+                                        <button data-config-view class="btn btn-outline-secondary" type="button"
                                                 aria-label="@(_showPrimaryKey ? "Hide key 1" : "Show key 1")"
                                                 aria-pressed="@(_showPrimaryKey ? "true" : "false")"
                                                 @onclick="@(() => _showPrimaryKey = !_showPrimaryKey)">
@@ -114,7 +114,7 @@ var overviewRequireProfile = bool.TryParse(overviewRequireProfileSetting?.DraftV
                                                @bind:get="overviewSecondaryKeySetting.DraftValue"
                                                @bind:set="@(value => SetSettingValueAsync(overviewSecondaryKeySetting, value))"
                                                @bind:event="oninput" />
-                                        <button class="btn btn-outline-secondary" type="button"
+                                        <button data-config-view class="btn btn-outline-secondary" type="button"
                                                 aria-label="@(_showSecondaryKey ? "Hide key 2" : "Show key 2")"
                                                 aria-pressed="@(_showSecondaryKey ? "true" : "false")"
                                                 @onclick="@(() => _showSecondaryKey = !_showSecondaryKey)">

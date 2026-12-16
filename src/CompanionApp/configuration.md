@@ -5,7 +5,7 @@
 - **.NET 10 SDK** and a checkout of this repository to run CompanionApp. Follow the [shared setup](readme.md#set-up-companionapp).
 - **An existing Azure App Configuration store**, its HTTPS endpoint, and the exact label when updating an existing configuration.
 - **An authenticated Azure identity** for CompanionApp. For local development, use the [Azure sign-in steps](readme.md#sign-in-for-azure-workflows).
-- **App Configuration Data Owner** on the store for the identity running CompanionApp. App Configuration Data Reader permits reading but not publishing; Azure management-plane access alone is not sufficient.
+- **App Configuration Data Owner** on the store for the identity running CompanionApp. App Configuration Data Reader permits reading but not publishing; with Data Reader only, labels [open read-only](#view-configuration-read-only). Azure management-plane access alone is not sufficient.
 - **Network access to the store** from the machine running CompanionApp. Private endpoints require the corresponding network access and DNS resolution.
 
 ## Connect to a store
@@ -19,6 +19,7 @@ Edit these JSON property paths in [appsettings.Development.json](appsettings.Dev
 | `CompanionApp.AppConfigurationEndpoint` | Use your existing store's HTTPS endpoint ending in `.azconfig.io`. This is not the proxy URL. Leave empty when not using the editor. |
 | `CompanionApp.AppConfigurationLabel` | Use the exact, case-sensitive label read by your proxy. Leave empty only when using unlabeled settings. |
 | `CompanionApp.BypassConfig` | Keep `false` for normal use. This is a development cache option, not an authentication or read-only mode. |
+| `CompanionApp.AppConfiguration.ReadOnly` | Default `false`. Set `true` to open every label [read-only](#view-configuration-read-only), for example when CompanionApp only monitors a store that another process publishes. |
 
 Confirm the proxy uses that same store and label through `AZURE_APPCONFIG_ENDPOINT` and `AZURE_APPCONFIG_LABEL`. The proxy's managed identity needs its own read permission; CompanionApp's permission does not grant access to the proxy.
 
@@ -60,6 +61,25 @@ Confirm the proxy uses that same store and label through `AZURE_APPCONFIG_ENDPOI
 
 Both actions create local drafts; only the final **Update** creates the label's settings in Azure. Creating a label does not switch any proxy to it.
 
+## View configuration read-only
+
+**A read-only label opens with nothing staged: Local change review stays at 0, and no control can stage or publish a change.** Labels open read-only when either applies:
+
+- `CompanionApp.AppConfiguration.ReadOnly` is `true`, for example the environment variable `CompanionApp__AppConfiguration__ReadOnly=true`.
+- CompanionApp's identity cannot write to the store, such as an identity with only App Configuration Data Reader.
+
+In read-only mode:
+
+- The header shows a **Read-only** badge and the reason. The configuration picker offers **View** instead of **New**, **Update**, and **Duplicate**.
+- Sections, tabs, Tokenomics summaries, search, and paging still work. Fields are read-only, and **Reset to defaults**, **Add Host**, **Save changes**, and **Update** are unavailable.
+- Opening a label doesn't stage the Tokenomics keys it lacks or the Tokenomics options cleanup. The missing keys show their ProxyConfig defaults instead, the values the proxy uses unless an environment variable overrides them.
+- At startup, CompanionApp doesn't create a missing or empty configured label; it logs a warning instead.
+
+**How CompanionApp detects write access.** After the first successful download from an endpoint, CompanionApp sends one conditional write, `If-Match: *`, for a random key under `companion-write-check/` that doesn't exist. The store refuses it without creating the key: `412` means the identity can write, and `403` means labels open read-only. Any other answer leaves editing available, and the check runs again on the next load. A save that the store refuses with `403` also switches the endpoint to read-only. The check doesn't run when `ReadOnly` is `true` or when `BypassConfig` loads the disk cache. Restart CompanionApp after granting write access.
+
+> [!NOTE]
+> Read-only mode protects the editor, not the store. Grant the identity App Configuration Data Reader when it must never write; the setting alone doesn't remove permissions.
+
 ## Confirm the proxy picked up the change
 
 - [ ] The editor reports **Updated and verified**, and the selected label contains the expected value and new `Warm:Sentinel`.
@@ -73,6 +93,7 @@ See [Change and verify proxy settings](../../docs/how-to/configure-app-configura
 | Symptom | Check |
 | --- | --- |
 | Proxy Configuration reports authentication failure or Azure `403` | Check the identity in the same environment as the app, the store endpoint, data-plane role assignments, and private-network access. Data Reader cannot publish changes. |
+| A **Read-only** badge appears unexpectedly | The badge's reason names the cause. Set `CompanionApp.AppConfiguration.ReadOnly` to `false`, or grant App Configuration Data Owner, then restart CompanionApp. |
 | The configured default label was not found | Check `CompanionApp.AppConfigurationLabel`, including case. The page keeps configuration selection available; it does not open a different label or create the missing label automatically. Select an existing configuration or explicitly create one with **New**. |
 | No proxy settings appear for a label | Match the label's case and check that the store contains published `Warm:` or `Cold:` keys. New stores can use **New**; existing labels without `Warm:Sentinel` need that key under the same label before Update. |
 | Update succeeds but proxy behavior is unchanged | Check the proxy's store and label, then the warm sentinel log or cold-setting restart requirement. See [App Configuration troubleshooting](../../docs/how-to/configure-app-configuration.md#troubleshoot-setting-changes). |

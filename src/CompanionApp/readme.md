@@ -93,6 +93,7 @@ The settings below are all under `CompanionApp`. Each description explains what 
 
 - `AppConfigurationEndpoint`: The HTTPS URL of the Azure App Configuration store you want to edit, ending in `.azconfig.io`. Use your store's endpoint, or leave it empty when you aren't using the configuration editor.
 - `AppConfigurationLabel`: The exact, case-sensitive label your proxy reads from that store. Match the proxy's label, or leave it empty for unlabeled settings.
+- `AppConfiguration:ReadOnly`: Opens every label read-only when `true`; default `false`. Labels also open read-only when CompanionApp's identity can't write to the store. Opening a read-only label stages nothing. See [View configuration read-only](configuration.md#view-configuration-read-only).
 - `ServerBaseUrl`: The base URL of your deployed proxy or backend for request testing. Change it when switching environments, or use a local URL such as `http://localhost:8000` for a local proxy.
 - `AuthorizationHeaderName`: The request header used to send your API key or token, such as `S7P-KEY`, `api-key`, or `Authorization`. Match the header your endpoint expects; this is the name, not the credential.
 - `AuthorizationHeaderPrefix`: The prefix for token authentication, normally `Bearer`. This is not an API key or access token; choose the authentication mode and supply the credential in the request form.

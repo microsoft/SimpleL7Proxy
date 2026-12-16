@@ -5,6 +5,37 @@ let unsaved = false;
 let busy = false;
 let dialogObserver;
 let modalStack = [];
+let readOnlyObserver;
+
+// Inside [data-config-readonly-root], text fields turn read-only and other controls are disabled. Navigation stays
+// available: tabs, list options, disclosure toggles (aria-controls), dialog close and [data-config-view] controls.
+const readOnlyViewControls = '[data-config-view], input[type="search"], [role="tab"], [role="option"], button[aria-controls], [data-dialog-cancel], .btn-close';
+const readOnlyTextInputs = new Set(['text', 'password', 'email', 'url', 'tel', 'number', 'date', 'datetime-local', 'month', 'time', 'week']);
+
+function lockReadOnlyControls() {
+    if (!document.querySelector('[data-config-readonly-root]')) return;
+    for (const control of document.querySelectorAll('[data-config-readonly-root] :is(button, input, select, textarea)')) {
+        if (control.matches(readOnlyViewControls)) continue;
+        // Only change controls that are still editable; an unconditional assignment would retrigger the observer.
+        if (control.matches('textarea') || (control.matches('input') && readOnlyTextInputs.has(control.type))) {
+            if (!control.readOnly) control.readOnly = true;
+        } else if (control.type !== 'hidden' && !control.disabled) {
+            control.disabled = true;
+        }
+    }
+}
+
+function watchReadOnlyControls() {
+    if (readOnlyObserver) return;
+    readOnlyObserver = new MutationObserver(lockReadOnlyControls);
+    readOnlyObserver.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['disabled', 'readonly', 'data-config-readonly-root']
+    });
+    lockReadOnlyControls();
+}
 
 function focusableElements(dialog) {
     return [...dialog.querySelectorAll('button, a[href], input, select, textarea, [tabindex]')]
@@ -85,6 +116,7 @@ export function setNavigationGuard(reference, hasChanges, isBusy) {
         document.addEventListener('focusin', guardModalFocus);
         syncModals();
     }
+    watchReadOnlyControls();
 }
 
 export function detachNavigationGuard() {
@@ -92,6 +124,8 @@ export function detachNavigationGuard() {
     window.removeEventListener('beforeunload', guardUnload);
     dialogObserver?.disconnect();
     dialogObserver = undefined;
+    readOnlyObserver?.disconnect();
+    readOnlyObserver = undefined;
     modalStack = [];
     document.removeEventListener('keydown', guardModalKeyboard, true);
     document.removeEventListener('focusin', guardModalFocus);
