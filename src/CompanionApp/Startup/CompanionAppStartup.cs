@@ -55,7 +55,11 @@ internal static class CompanionAppStartup
             app.Environment.EnvironmentName);
 
         await InitializeStoresAsync(app);
-        ProxyMetricsSeeder.Seed(app.Services.GetRequiredService<ProxyMetricsCatalog>());
+        // Sample catalog values exist for local UI previews; production shows only reported metrics.
+        if (app.Environment.IsDevelopment())
+        {
+            ProxyMetricsSeeder.Seed(app.Services.GetRequiredService<ProxyMetricsCatalog>());
+        }
 
         app.Lifetime.ApplicationStarted.Register(() => app.Logger.LogInformation(
             "CompanionApp started."));
