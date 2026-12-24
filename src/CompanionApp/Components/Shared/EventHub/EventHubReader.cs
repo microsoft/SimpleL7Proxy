@@ -820,7 +820,7 @@ public sealed class EventHubReader : BackgroundService
         var statusMessage = BuildStatusMessage(eventData, eventType, statusCode, statusLabel);
 
         TrackRequestPhase(eventData, RequestPhase.Final);
-        var phaseKey = GetPhaseKey(eventData);
+        var phaseKey = GetPhaseKey(eventData, out var phaseId);
         RequestPhaseRecord? phaseRecord = null;
         if (!string.IsNullOrWhiteSpace(phaseKey))
         {
@@ -873,7 +873,7 @@ public sealed class EventHubReader : BackgroundService
         finalizedItem.ResponseHeadersText = responseHeaders;
         finalizedItem.RequestBodyDisplay = summaryBody;
         finalizedItem.ResponseBody = responseBody;
-        finalizedItem.Phases = BuildPhaseView(phaseRecord, eventData, phaseKey);
+        finalizedItem.Phases = BuildPhaseView(phaseRecord, eventData, phaseId);
         finalizedItem.IsComplete = true;
         finalizedItem.IsFailed = failed;
         finalizedItem.IsRunning = false;
@@ -1070,7 +1070,7 @@ public sealed class EventHubReader : BackgroundService
     // response) keyed by the request's S7P-ID so the detail view can show the full lifecycle.
     private void TrackRequestPhase(IReadOnlyDictionary<string, string> eventData, RequestPhase phase)
     {
-        var key = GetPhaseKey(eventData);
+        var key = GetPhaseKey(eventData, out _);
         if (string.IsNullOrWhiteSpace(key))
         {
             return;
@@ -1103,8 +1103,8 @@ public sealed class EventHubReader : BackgroundService
     // EventHubMonitorStore.MarkRequestFinalized rather than adding a second row.
     private void TrackPendingRequest(IReadOnlyDictionary<string, string> eventData)
     {
-        var key = GetPhaseKey(eventData);
-        if (string.IsNullOrWhiteSpace(key) || !_requestPhases.TryGetValue(key, out var record))
+        var key = GetPhaseKey(eventData, out var phaseId);
+        if (phaseId is null || key is null || !_requestPhases.TryGetValue(key, out var record))
         {
             return;
         }
@@ -1123,7 +1123,7 @@ public sealed class EventHubReader : BackgroundService
             IsRunning = true,
             IsComplete = false,
             IsFailed = false,
-            Phases = BuildPendingPhaseView(record, key),
+            Phases = BuildPendingPhaseView(record, phaseId),
         };
 
         record.PendingItem = pendingItem;
@@ -1141,14 +1141,15 @@ public sealed class EventHubReader : BackgroundService
         };
     }
 
-    private static string? GetPhaseKey(IReadOnlyDictionary<string, string> eventData)
+    private static string? GetPhaseKey(IReadOnlyDictionary<string, string> eventData, out string? phaseId)
     {
         // S7P-ID is the stable request identity shared by the enqueue, every backend attempt (whose
         // MID carries an attempt suffix like "-234-1"), and the final proxy response. Fall back to
         // MID for events that omit it.
-        return FirstNonEmpty(
+        phaseId = FirstNonEmpty(
             GetValue(eventData, "S7P-ID"),
             GetValue(eventData, "MID"));
+        return EventFields.ScopedKey(GetValue(eventData, "ValidatedCallerAppId"), phaseId);
     }
 
     private string BuildEnqueuePhaseText(RequestPhaseRecord? record, IReadOnlyDictionary<string, string> finalData)

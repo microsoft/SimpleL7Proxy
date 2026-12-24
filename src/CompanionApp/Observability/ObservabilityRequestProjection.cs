@@ -76,13 +76,15 @@ public sealed class ObservabilityRequestProjection
     public IReadOnlyList<ApplicationCount> SuccessfulApplications { get; }
     public IReadOnlyList<ApplicationCount> FailedApplications { get; }
 
-    // Groups and filters by the configured display name, falling back to the validated caller app ID.
-    private string? ResolveApplication(MultiRequestStatusItem item)
-    {
-        var value = FirstPhaseValue(item.Phases, "ValidatedCallerAppId")
-            ?? ExtractHeaderValue(item.RequestHeadersText, "ValidatedCallerAppId");
-        return _applicationNames.Label(value);
-    }
+    internal static string? RequestCaller(MultiRequestStatusItem item) =>
+        FirstPhaseValue(item.Phases, "ValidatedCallerAppId")
+        ?? ExtractHeaderValue(item.RequestHeadersText, "ValidatedCallerAppId");
+
+    private string? ResolveApplication(MultiRequestStatusItem item) => _applicationNames.Label(RequestCaller(item));
+
+    private static string? EndpointRequestKey(MultiRequestStatusItem item) =>
+        EventFields.ScopedKey(RequestCaller(item), ExtractHeaderValue(item.RequestHeadersText, "S7P-ID")
+            ?? ExtractHeaderValue(item.ResponseHeadersText, "S7P-ID"));
 
     /// <summary>Returns the proxy's route label for a request, used to name requests that record no model.</summary>
     internal static string? ResolveRoute(MultiRequestStatusItem item)
@@ -119,11 +121,9 @@ public sealed class ObservabilityRequestProjection
         // Endpoints are derived solely from the backend target inside backendLog
         // (e.g. "Using PAYGO URL: https://..."). Request paths are NOT endpoints.
         // Both S7P-BackendRequest (single attempt) and the final S7P-ProxyRequest
-        // (which carries every Attempt-N-backendLog) contribute. The same attempt's
-        // log is emitted identically by both, so dedupe on the exact log string to
-        // avoid double counting while still picking up retry attempts that only
-        // appear inside the ProxyRequest summary.
-        var seenLogs = new HashSet<string>(StringComparer.Ordinal);
+        // (which carries every Attempt-N-backendLog) contribute. Deduplicate
+        // exact log echoes only within a caller, retaining summary-only retries.
+        var seenLogs = new HashSet<(Guid Caller, string Log)>();
 
         static string NormalizeModel(string? model)
         {
@@ -206,8 +206,7 @@ public sealed class ObservabilityRequestProjection
                 return NormalizeModel(directModel);
             }
 
-            var requestId = ExtractHeaderValue(item.RequestHeadersText, "S7P-ID")
-                ?? ExtractHeaderValue(item.ResponseHeadersText, "S7P-ID");
+            var requestId = EndpointRequestKey(item);
 
             if (!string.IsNullOrWhiteSpace(requestId)
                 && requestModelById.TryGetValue(requestId.Trim(), out var modelFromRequestId))
@@ -242,8 +241,7 @@ public sealed class ObservabilityRequestProjection
                 return directLabel.Trim();
             }
 
-            var requestId = ExtractHeaderValue(item.RequestHeadersText, "S7P-ID")
-                ?? ExtractHeaderValue(item.ResponseHeadersText, "S7P-ID");
+            var requestId = EndpointRequestKey(item);
             if (!string.IsNullOrWhiteSpace(requestId)
                 && requestLabelById.TryGetValue(requestId.Trim(), out var mappedLabel)
                 && !string.IsNullOrWhiteSpace(mappedLabel))
@@ -389,8 +387,7 @@ public sealed class ObservabilityRequestProjection
                 ExtractHeaderValue(item.RequestHeadersText, "Priority")
                 ?? ExtractHeaderValue(item.ResponseHeadersText, "Priority"));
 
-            var requestId = ExtractHeaderValue(item.RequestHeadersText, "S7P-ID")
-                ?? ExtractHeaderValue(item.ResponseHeadersText, "S7P-ID");
+            var requestId = EndpointRequestKey(item);
 
             if (string.Equals(item.EventType, "S7P-ProxyRequest", StringComparison.OrdinalIgnoreCase)
                 && !string.IsNullOrWhiteSpace(requestId)
@@ -484,7 +481,7 @@ public sealed class ObservabilityRequestProjection
                 if (!string.IsNullOrWhiteSpace(backendLog))
                 {
                     usedBackendLog = true;
-                    if (seenLogs.Add(backendLog))
+                    if (seenLogs.Add((EventFields.Caller(RequestCaller(item)), backendLog)))
                     {
                         AggregateBackendLog(item, backendLog);
                     }
@@ -509,7 +506,7 @@ public sealed class ObservabilityRequestProjection
                 }
 
                 usedAttemptLogs = true;
-                if (seenLogs.Add(backendLog))
+                if (seenLogs.Add((EventFields.Caller(RequestCaller(item)), backendLog)))
                 {
                     AggregateBackendLog(item, backendLog);
                 }
@@ -751,8 +748,7 @@ public sealed class ObservabilityRequestProjection
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var item in items)
         {
-            var requestId = ExtractHeaderValue(item.RequestHeadersText, "S7P-ID")
-                ?? ExtractHeaderValue(item.ResponseHeadersText, "S7P-ID");
+            var requestId = EndpointRequestKey(item);
             if (string.IsNullOrWhiteSpace(requestId))
             {
                 continue;
@@ -776,8 +772,7 @@ public sealed class ObservabilityRequestProjection
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var item in items)
         {
-            var requestId = ExtractHeaderValue(item.RequestHeadersText, "S7P-ID")
-                ?? ExtractHeaderValue(item.ResponseHeadersText, "S7P-ID");
+            var requestId = EndpointRequestKey(item);
             if (string.IsNullOrWhiteSpace(requestId))
             {
                 continue;

@@ -2,6 +2,7 @@
 @implements IDisposable
 @using CompanionApp.Components.Shared
 @using CompanionApp.Components.Shared.EventHub
+@using CompanionApp.Observability
 @using System.Globalization
 @using Microsoft.AspNetCore.Components.Web
 
@@ -698,7 +699,7 @@
     // anymore (completed, or no longer in the scoped/filtered Items list). A 1s timer just checks
     // whether this set is non-empty and, if so, re-renders so each row's elapsed time ticks up -
     // no per-item timers, no manual duration math outside of GetDurationDisplay.
-    private readonly HashSet<string> _runningRequestIds = new(StringComparer.Ordinal);
+    private readonly HashSet<(Guid Caller, string Id)> _runningRequestIds = [];
     private System.Threading.Timer? _liveTimer;
 
     protected override void OnInitialized()
@@ -721,8 +722,9 @@
         _liveTimer?.Dispose();
     }
 
-    private static string GetRunningRequestKey(MultiRequestStatusItem item) =>
-        item.Phases?.SevenPId is { Length: > 0 } id ? id : item.RequestNumber.ToString(CultureInfo.InvariantCulture);
+    private static (Guid Caller, string Id) GetRunningRequestKey(MultiRequestStatusItem item) =>
+        (EventFields.Caller(ObservabilityRequestProjection.RequestCaller(item)),
+            item.Phases?.SevenPId is { Length: > 0 } id ? id : item.RequestNumber.ToString(CultureInfo.InvariantCulture));
 
     private void UpdateRunningRequestIds()
     {
@@ -758,9 +760,9 @@
 
         if (SelectedItem is not null)
         {
-            SelectedItem = Items.FirstOrDefault(item => string.Equals(
-                GetRunningRequestKey(item), GetRunningRequestKey(SelectedItem), StringComparison.Ordinal))
-                ?? SelectedItem;
+            var selectedKey = GetRunningRequestKey(SelectedItem);
+            SelectedItem = Items.FirstOrDefault(item => GetRunningRequestKey(item) == selectedKey);
+            if (SelectedItem is null) CloseDetail();
         }
     }
 

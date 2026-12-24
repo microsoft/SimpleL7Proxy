@@ -70,6 +70,7 @@ Records are routed by their `Type` field. All other `Type` values MUST be ignore
 | `S7P-ProxyRequestRequeued` | Requeue signal (counted as a retry). |
 
 ### D.3 Correlation & identity
+- **Caller scope:** phase, lifecycle and endpoint lookups use the validated caller application ID, not the display name. Records without a valid caller retain legacy grouping separately. The request inspector displays the original request ID, not the internal grouping key.
 - **Request identity (phases):** `S7P-ID`, falling back to `MID`. Shared across enqueue, every attempt, and the final proxy record.
 - **Lifecycle correlation:** `GUID`, falling back to `MID`. (`MID` differs per backend attempt; `GUID` is stable per request.)
 - INVARIANT: after a final `S7P-ProxyRequest`/`Expired`/`Requeued` is processed, its lifecycle and phase entries for that key MUST be released.
