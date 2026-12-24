@@ -50,6 +50,82 @@ public sealed class ObservabilityProjectionTests {
         Assert.AreEqual(1, filtered.FilteredRequests.Single().RequestNumber);
     }
 
+    [DataTestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task InterleavedRequestsWithTheSameIdKeepTheirOwnPhasesAndLifecycle(bool useMidOnly) {
+        var first = Guid.NewGuid().ToString("D");
+        var second = Guid.NewGuid().ToString("D");
+        var id = Guid.NewGuid().ToString("N");
+        string Row(string type, string caller, string marker) {
+            var fields = new Dictionary<string, string> {
+                ["Type"] = "S7P-" + type, ["ValidatedCallerAppId"] = caller, ["Message"] = marker,
+                ["MID"] = useMidOnly ? id : marker, ["Status"] = "200"
+            };
+            if (!useMidOnly) {
+                fields["S7P-ID"] = id;
+                fields["GUID"] = "shared-lifecycle";
+            }
+            return System.Text.Json.JsonSerializer.Serialize(fields);
+        }
+        var file = Path.GetTempFileName();
+        try {
+            await File.WriteAllLinesAsync(file, [
+                Row("ProxyRequestEnqueued", first, "first-start"),
+                Row("ProxyRequestEnqueued", second, "second-start"),
+                Row("BackendRequest", second, "second-attempt"),
+                Row("BackendRequest", first, "first-attempt"),
+                Row("ProxyRequest", "", "unbound"),
+                Row("ProxyRequest", first.ToUpperInvariant(), "first-end"),
+                Row("ProxyRequest", second, "second-end")
+            ]);
+            var monitor = new EventHubMonitorStore();
+            using var reader = new EventHubReader(monitor, new ProxyMetricsCatalog(),
+                Microsoft.Extensions.Options.Options.Create(new EventHubMonitorOptions { EventHubEnabled = false, LocalFilePath = file }),
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<EventHubReader>.Instance);
+            await reader.StartAsync(CancellationToken.None);
+            await reader.ExecuteTask!;
+            await reader.StopAsync(CancellationToken.None);
+            var requests = monitor.GetSnapshot().Requests.Where(item => item.EventType != "S7P-BackendRequest")
+                .OrderBy(item => item.RequestNumber).ToArray();
+            Assert.AreEqual(3, requests.Length);
+            Assert.IsTrue(requests.All(item => item.IsComplete && item.Phases?.SevenPId == id));
+            foreach (var (item, caller) in new[] { (requests[0], first), (requests[1], second) }) {
+                var phases = item.Phases!;
+                foreach (var phase in new[] { phases.Enqueue!, phases.Attempts.Single(), phases.Final! }) {
+                    Assert.AreEqual(Guid.Parse(caller), Guid.Parse(phase.Single(f => f.Key == "ValidatedCallerAppId").Value));
+                }
+                StringAssert.Contains(item.ResponseHeadersText, caller == first ? "first-start" : "second-start");
+                Assert.IsFalse(item.ResponseHeadersText.Contains(caller == first ? "second-" : "first-"));
+            }
+            Assert.IsNull(requests[2].Phases!.Enqueue);
+            Assert.AreEqual(0, requests[2].Phases!.Attempts.Count);
+        } finally {
+            File.Delete(file);
+        }
+    }
+
+    [TestMethod]
+    public void Endpoints_DoNotDeduplicateOrBorrowModelsAcrossValidatedCallers() {
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        const string log = "Using PRIMARY URL: https://primary.example/api";
+        ObservedRequestSnapshot Attempt(int index, Guid caller) => Request(index, "", "", 200, "/chat") with {
+            EventType = "S7P-BackendRequest",
+            RequestHeadersText = $"S7P-ID: shared\nValidatedCallerAppId: {caller}",
+            ResponseHeadersText = $"backendLog: {log}"
+        };
+        ObservedRequestSnapshot Summary(int index, Guid caller, string model) => Request(index, "", model, 200, "/chat") with {
+            RequestHeadersText = $"S7P-ID: shared\nValidatedCallerAppId: {caller}\nModel: {model}",
+            ResponseHeadersText = $"Attempt-1-backendLog: {log}"
+        };
+        var endpoints = ObservabilityProjectionCache.For(CreatePublication(
+            Attempt(1, first), Attempt(2, second), Summary(3, first, "first"), Summary(4, second, "second")))
+            .GetRequests("all", "All envs", "All users", "All models").EndpointTiles;
+        CollectionAssert.AreEquivalent(new[] { "first", "second" }, endpoints.Select(e => e.Path).ToArray());
+        Assert.IsTrue(endpoints.All(e => e.Calls == 1));
+    }
+
     [TestMethod]
     public async Task Paths_UseMatchedRouteFromEnqueuePhaseWithoutRawPath() {
         var mid = Guid.NewGuid().ToString("N");

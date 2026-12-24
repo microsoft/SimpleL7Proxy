@@ -36,6 +36,13 @@ internal static class EventFields
     /// </summary>
     public static string? CorrelationKey(IReadOnlyDictionary<string, string> data)
     {
-        return FirstNonEmpty(Get(data, "GUID"), Get(data, "MID"));
+        return ScopedKey(Get(data, "ValidatedCallerAppId"), FirstNonEmpty(Get(data, "GUID"), Get(data, "MID")));
     }
+
+    // Use the same fixed-width scope for legacy rows, so their IDs cannot impersonate a scoped key.
+    internal static string? ScopedKey(string? callerId, string? id) =>
+        string.IsNullOrWhiteSpace(id) ? null : $"{Caller(callerId):N}:{id.Trim()}";
+
+    internal static Guid Caller(string? callerId) =>
+        Guid.TryParse(callerId, out var caller) ? caller : Guid.Empty;
 }
