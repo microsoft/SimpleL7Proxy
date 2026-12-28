@@ -639,7 +639,7 @@ public class ProxyWorker : IConfigChangeSubscriber
 
                                 foreach (var header in proxyResponse.Headers)
                                 {
-                                    if (s_excludedHeaders.Contains(header.Key)) continue;
+                                    if (s_excludedHeaders.Contains(header.Key) || ProxyEvent.ExportPolicy.IsAttributionHeader(header.Key)) continue;
                                     requestAttempt[header.Key] = string.Join(", ", header.Value);
                                     //Console.WriteLine("requestAttempt[{0}] = {1}", header.Key, header.Value);
                                 }
@@ -754,7 +754,7 @@ public class ProxyWorker : IConfigChangeSubscriber
                                 // trying the next host, matching the 3xx/4xx/5xx failure path.
                                 foreach (var header in proxyResponse.Headers)
                                 {
-                                    if (s_excludedHeaders.Contains(header.Key)) continue;
+                                    if (s_excludedHeaders.Contains(header.Key) || ProxyEvent.ExportPolicy.IsAttributionHeader(header.Key)) continue;
                                     requestAttempt[header.Key] = string.Join(", ", header.Value);
                                 }
 
@@ -1111,6 +1111,7 @@ public class ProxyWorker : IConfigChangeSubscriber
             _logger.LogInformation("< " + request.Guid);
             foreach (var header in proxyResponse.Headers)
             {
+                if (ProxyEvent.ExportPolicy.IsAttributionHeader(header.Key)) continue;
                 _logger.LogInformation("  < {Key}: {Value}", header.Key, string.Join(", ", header.Value));
             }
         }
@@ -1335,7 +1336,7 @@ public class ProxyWorker : IConfigChangeSubscriber
 
         foreach (var header in proxyResponse.Headers.ToList())
         {
-            if (s_excludedHeaders.Contains(header.Key)) continue;
+            if (s_excludedHeaders.Contains(header.Key) || ProxyEvent.ExportPolicy.IsAttributionHeader(header.Key)) continue;
             requestAttempt[header.Key] = string.Join(", ", header.Value);
         }
 

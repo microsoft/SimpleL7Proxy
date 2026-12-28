@@ -13,6 +13,7 @@ SimpleL7Proxy exports structured operational metadata without forwarding arbitra
 | `EventUserAliasDelegated` | `Cold:Logging:EventUserAliasDelegated` | `false` | Alias the verified delegated caller's signed `oid`. |
 | `EventEndUserAppIds` | `Cold:Logging:EventEndUserAppIds` | empty | Comma-separated, nonempty dashed application GUIDs allowed to assert an app-only `x-gw-end-user` pseudonym. |
 | `EventFeatureLabels` | `Cold:Logging:EventFeatureLabels` | empty | Comma-separated, reviewed `app-guid/feature` pairs. Feature grammar: `^[a-z0-9][a-z0-9._-]{0,47}$`. |
+| `EventItemKinds` | `Cold:Logging:EventItemKinds` | empty | Comma-separated, unique `app-guid/feature/kind` triples. Each pair must appear in `EventFeatureLabels`; kind grammar: `^[a-z][a-z0-9_-]{0,15}$`. |
 | `ObserveRequestMetadata` | `Cold:Logging:ObserveRequestMetadata` | `false` | Observe request metadata when `TokenomicsEnable=false`. |
 | `ObservePassThroughUsage` | `Cold:Logging:ObservePassThroughUsage` | `false` | Also observe usage in successful, unencoded JSON or SSE copied by the default pass-through processor. |
 | `ObservePassThroughModel` | `Cold:Logging:ObservePassThroughModel` | `false` | During pass-through usage observation, allow a mapped response model if the request object has no `model` key. |
@@ -41,7 +42,7 @@ Every proxied request produces a `ProxyEvent` — a key/value dictionary contain
 ### How It Works
 
 ```
-Verified app + reviewed attribution + request method + final observation
+Verified app + reviewed attribution (item only on the final root request) + request method + final observation
     ↓
 ProxyEvent.SendEvent() → allowlisted metadata
     ├── Application Insights request/dependency/exception/event
@@ -273,11 +274,32 @@ Supply `EventUserAliasKey` separately by secret reference. `UserAlias` is a 64-c
 
 - Delegated: a valid, nonempty `scp` and a signed, nonempty `oid` select `s7p-user-v1:{app}:{oid}`. The header is never a fallback.
 - App-only: no `scp` and a listed app select `s7p-end-user-v1:{app}:{pseudonym}`. Trim `x-gw-end-user` and require `^[A-Za-z0-9_-]{22,128}$`, excluding dashed and 32-hex GUIDs. Even a 64-hex input is hashed again.
-- If present, `idtyp` must agree (`user` or `app`, respectively). Malformed or conflicting claims suppress the alias. Raw identifiers and `x-gw-session` are not exported or assigned to Application Insights user/session fields.
+- If present, `idtyp` must agree (`user` or `app`, respectively). Malformed or conflicting claims suppress the alias. The raw assertion headers are not exported or assigned to Application Insights user/session fields.
 - `CallerFeature` is the bare, trimmed `x-gw-feature` only for an exact reviewed pair. An invalid or unlisted assertion omits that field, not the call.
 
 > [!WARNING]
 > **Upgrading from key-only configuration:** select the intended alias source explicitly. A missing or invalid required key prevents startup. Rotating the key renumbers every alias.
+
+## Link a request to the original item
+
+**Enable item export only for an app that creates random, non-secret 16-byte item references and replaces client-supplied assertions.** The proxy can verify the app and the format, not how the app generated the reference. Never use a session ID, credential, user ID, name or URL.
+
+```text
+EventFeatureLabels=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/read
+EventItemKinds=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/read/book
+StripRequestHeaders=x-gw-session
+```
+
+The third line keeps the header off the backend request; add it to any existing strip list. `DisallowedHeaders` removes the header **before** attribution instead.
+
+| Step | Example | Result |
+|---|---|---|
+| 1. The listed app presents an app-only bearer with `x-gw-feature: read`. | `x-gw-session: book.0123456789abcdef0123456789abcdef` | One exact kind, a dot and 32 lowercase hex digits qualify. |
+| 2. The final `S7P-ProxyRequest` has `ParentId` equal to its projected `MID`. | Same `ValidatedCallerAppId` and `CallerFeature` | `CallerItemKind=book` and `CallerItemHandle=0123456789abcdef0123456789abcdef` are exported together. No alias key is required. |
+| 3. An operator opens the request in Companion. | [Configure the matching route](../../src/CompanionApp/readme.md#original-item-links) | **Open original** uses only that route and the handle. The destination must authorize the viewer again. |
+
+> [!TIP]
+> **No item fields?** Check the caller, feature, kind, header count and root event. Delegated calls, attempts, summaries, child requests and malformed assertions never supply an item. Invalid or duplicate configuration prevents startup.
 
 ## Interpret response-derived model estimates
 

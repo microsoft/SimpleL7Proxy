@@ -11,11 +11,15 @@ namespace SimpleL7Proxy.Events;
 
 // A projected event contains no source URI, exception, headers, arbitrary metrics or extra properties.
 internal sealed class EventExportPolicy {
+    private const string ItemHeader = "x-gw-session";
+    private static readonly FrozenSet<string> AssertionHeaders = FrozenSet.Create(StringComparer.OrdinalIgnoreCase,
+        ItemHeader, "x-gw-end-user", "x-gw-feature");
     private static readonly CultureInfo Culture = CultureInfo.InvariantCulture;
     private readonly FrozenSet<string> _models;
     private readonly FrozenDictionary<string, string> _responseModels;
     private readonly FrozenSet<Guid> _endUserApps;
     private readonly FrozenSet<(Guid App, string Feature)> _features;
+    private readonly FrozenSet<EventItemBinding> _itemKinds;
     private readonly bool _aliasDelegated;
     private readonly byte[]? _aliasKey;
     private readonly string _midPrefix;
@@ -45,10 +49,17 @@ internal sealed class EventExportPolicy {
         _endUserApps = (options?.EventEndUserAppIds ?? []).Select(ParseAppId).ToFrozenSet();
         _features = (options?.EventFeatureLabels ?? []).Select(entry => {
             var pair = entry.Split('/', 2);
-            if (pair.Length != 2 || !IsFeature(pair[1]))
+            if (pair.Length != 2 || !EventItemBinding.IsFeature(pair[1]))
                 throw new FormatException("EventFeatureLabels requires application GUID/feature pairs with lowercase ASCII labels up to 48 characters.");
             return (ParseAppId(pair[0]), pair[1]);
         }).ToFrozenSet();
+        var itemKinds = new HashSet<EventItemBinding>();
+        foreach (var entry in options?.EventItemKinds ?? []) {
+            var binding = EventItemBinding.Parse(entry);
+            if (!_features.Contains((binding.App, binding.Feature)) || !itemKinds.Add(binding))
+                throw new FormatException("EventItemKinds requires unique app-guid/feature/kind entries covered by EventFeatureLabels.");
+        }
+        _itemKinds = itemKinds.ToFrozenSet();
         if (!string.IsNullOrEmpty(options?.EventUserAliasKey)) {
             _aliasKey = Convert.FromBase64String(options.EventUserAliasKey);
             if (_aliasKey.Length != 32)
@@ -58,13 +69,14 @@ internal sealed class EventExportPolicy {
             throw new FormatException("User alias export requires EventUserAliasKey.");
     }
 
-    private static Guid ParseAppId(string value) =>
+    internal static Guid ParseAppId(string value) =>
         Guid.TryParseExact(value, "D", out var app) && app != Guid.Empty && value.Equals(app.ToString("D"), StringComparison.OrdinalIgnoreCase)
             ? app : throw new FormatException("Event attribution requires a nonempty dashed application GUID.");
 
-    private static bool IsFeature(string? value) => value is { Length: <= 48 } && IsLabel(value) && !value.Any(char.IsAsciiLetterUpper);
+    // Raw header diagnostics must not become a second export path, even for malformed assertions.
+    internal bool IsAttributionHeader(string? name) => _itemKinds.Count != 0 && name != null && AssertionHeaders.Contains(name);
 
-    // Capture once after header stripping, before profile rules. Only the digest and reviewed feature travel with events.
+    // Capture once after header stripping, before profile rules. Never retain an unparsed session value.
     internal void ApplyAttribution(RequestData request) {
         var data = request.EventData;
         data.ExportAttribution = default;
@@ -81,8 +93,14 @@ internal sealed class EventExportPolicy {
         }
         var alias = input is null ? null : Convert.ToHexStringLower(HMACSHA256.HashData(_aliasKey!, Encoding.ASCII.GetBytes(input)));
         var feature = _features.Count == 0 ? null : request.Headers["x-gw-feature"]?.Trim();
-        if (feature != null && (!IsFeature(feature) || !_features.Contains((app, feature)))) feature = null;
-        data.ExportAttribution = (app, request.IsAppOnly, alias, feature);
+        if (feature != null && (!EventItemBinding.IsFeature(feature) || !_features.Contains((app, feature)))) feature = null;
+        (string Kind, string Handle)? item = null;
+        if (_itemKinds.Count != 0 && request.IsAppOnly && feature is not null &&
+            request.Headers.GetValues(ItemHeader) is [{ Length: <= 49 } session] &&
+            session.Split('.', 2) is [var kind, var handle] && _itemKinds.Contains(new(app, feature, kind)) &&
+            EventItemBinding.IsHandle(handle))
+            item = (kind, handle);
+        data.ExportAttribution = (app, request.IsAppOnly, alias, feature, item);
     }
 
     internal ProxyEvent Project(ProxyEvent source) {
@@ -109,8 +127,16 @@ internal sealed class EventExportPolicy {
             if (attribution.App == app) {
                 if (attribution.UserAlias is { } alias && (attribution.AppOnly ? _endUserApps.Contains(app) : _aliasDelegated))
                     result["UserAlias"] = alias;
-                if (attribution.Feature is { } feature && _features.Contains((app, feature)))
+                if (attribution.Feature is { } feature && _features.Contains((app, feature))) {
                     result["CallerFeature"] = feature;
+                    // Only the final root request owns a locator, never an attempt, summary or child.
+                    if (result.Type == EventType.ProxyRequest && result.MID is not null && source.ParentId == source.MID &&
+                        attribution.AppOnly && attribution.Item is { } item && _itemKinds.Contains(new(app, feature, item.Kind)) &&
+                        EventItemBinding.IsHandle(item.Handle)) {
+                        result["CallerItemKind"] = item.Kind;
+                        result["CallerItemHandle"] = item.Handle;
+                    }
+                }
             }
         }
 

@@ -124,6 +124,7 @@ public static class ConfigParser
         ("EventUserAliasDelegated", "EventUserAliasDelegated"),
         ("EventEndUserAppIds", "EventEndUserAppIds"),
         ("EventFeatureLabels", "EventFeatureLabels"),
+        ("EventItemKinds", "EventItemKinds"),
         ("LocalEventDebug", "LocalEventDebug"),
         ("EventBackendHostLabels", "EventBackendHostLabels"),
         ("LOGTOFILE", "LogToFile"),
