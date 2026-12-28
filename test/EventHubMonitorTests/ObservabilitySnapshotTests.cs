@@ -1,6 +1,12 @@
+using System.Text.Json;
 using CompanionApp.Components.Shared;
 using CompanionApp.Components.Shared.EventHub;
 using CompanionApp.Observability;
+using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.Web;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -9,6 +15,146 @@ namespace EventHubMonitorTests;
 /// <summary>Validates immutable publications, central cadence, usage normalization and idle expiry.</summary>
 [TestClass]
 public sealed class ObservabilitySnapshotTests {
+    private const string Route = "https://demo.example/#/library/";
+    private const string Handle = "0123456789abcdef0123456789abcdef";
+
+    [TestMethod]
+    public async Task ItemLinks_RenderOnlyForTheSelectedCallerThroughPublication() {
+        var app = Guid.NewGuid().ToString("D");
+        var final = FinalRequest(app);
+        var enqueue = new Dictionary<string, string>(final) { ["Type"] = "S7P-ProxyRequestEnqueued" };
+        enqueue.Remove("CallerItemKind");
+        enqueue.Remove("CallerItemHandle");
+        var other = new Dictionary<string, string>(final) {
+            ["ValidatedCallerAppId"] = Guid.NewGuid().ToString("D"), ["UserAlias"] = new string('b', 64)
+        };
+        var rows = await PublishRequestsAsync(Routes($"{app}/read/book={Route}"),
+            JsonSerializer.Serialize(enqueue), JsonSerializer.Serialize(final), JsonSerializer.Serialize(other));
+        Assert.AreEqual(2, rows.Count);
+        var selected = rows.Single(row => row.Phases!.Enqueue != null);
+        var unlisted = rows.Single(row => row != selected);
+        var html = await RenderAsync([unlisted, selected], selected);
+        StringAssert.Contains(html, "Feature: <strong>read</strong>");
+        StringAssert.Contains(html, "User alias: <code>" + final["UserAlias"] + "</code>");
+        StringAssert.Contains(html, $"href=\"{Route}{Handle}\"");
+        StringAssert.Contains(html, "target=\"_blank\"");
+        StringAssert.Contains(html, "rel=\"noopener noreferrer\"");
+        StringAssert.Contains(html, "referrerpolicy=\"no-referrer\"");
+        StringAssert.Contains(html, "Open original");
+        Assert.IsFalse(html.Contains(other["UserAlias"]) || html.Contains("CallerItem"));
+        Assert.IsFalse(JsonSerializer.Serialize(rows).Contains(Handle), "No locator in generic phase text or snapshots.");
+
+        html = await RenderAsync([selected, unlisted], unlisted);
+        StringAssert.Contains(html, other["UserAlias"]);
+        Assert.IsFalse(html.Contains("Open original") || html.Contains(Handle) || html.Contains(final["UserAlias"]));
+
+        var off = await PublishRequestsAsync(Routes(), JsonSerializer.Serialize(final));
+        html = await RenderAsync(off, off.Single());
+        StringAssert.Contains(html, final["UserAlias"]);
+        Assert.IsFalse(html.Contains("Open original") || html.Contains(Handle));
+
+        final.Remove("UserAlias");
+        var direct = await PublishRequestsAsync(Routes($"{app}/read/book={Route}"), JsonSerializer.Serialize(final));
+        html = await RenderAsync(direct, direct.Single());
+        StringAssert.Contains(html, $"href=\"{Route}{Handle}\"");
+        Assert.IsFalse(html.Contains("User alias:"));
+    }
+
+    [TestMethod]
+    public async Task ItemLinks_RejectConflictingPhasesLegacyFieldsAndMalformedAssertions() {
+        var app = Guid.NewGuid().ToString("D");
+        var final = FinalRequest(app);
+        var json = JsonSerializer.Serialize(final);
+        var conflicting = new Dictionary<string, string>(final) {
+            ["Type"] = "S7P-ProxyRequestEnqueued", ["ValidatedCallerAppId"] = Guid.NewGuid().ToString("D")
+        };
+        conflicting.Remove("CallerItemKind");
+        conflicting.Remove("CallerItemHandle");
+        var inputs = new List<string> {
+            JsonSerializer.Serialize(conflicting), json,
+            JsonSerializer.Serialize(new Dictionary<string, string>(final) { ["Type"] = "S7P-BackendRequest" }), json,
+            json[..^1] + $",\"CallerItemHandle\":\"{Handle}\"}}",
+            json[..^1] + $",\"validatedcallerappid\":\"{app}\"}}",
+            json.Replace($"\"{Handle}\"", new string('1', 32)),
+        };
+        foreach (var (field, value) in new Dictionary<string, string> {
+            ["ParentId"] = Guid.NewGuid().ToString("N"), ["GUID"] = "legacy", ["S7P-ID"] = final["MID"],
+            ["CallerFeature"] = "write", ["CallerItemKind"] = "other", ["CallerItemHandle"] = "https://forbidden.example/?text",
+            ["UserAlias"] = "forbidden@example.invalid", ["x-gw-session"] = "forbidden",
+            ["x-gw-end-user"] = "forbidden", ["x-gw-feature"] = "forbidden",
+            ["ValidatedCallerAppId"] = Guid.Empty.ToString("D")
+        }) inputs.Add(JsonSerializer.Serialize(new Dictionary<string, string>(final) { [field] = value }));
+        foreach (var field in new[] { "CallerFeature", "ValidatedCallerAppId", "CallerItemKind", "CallerItemHandle", "ParentId" }) {
+            var missing = new Dictionary<string, string>(final);
+            missing.Remove(field);
+            inputs.Add(JsonSerializer.Serialize(missing));
+        }
+        var rows = await PublishRequestsAsync(Routes($"{app}/read/book={Route}"), inputs.ToArray());
+        Assert.AreEqual(inputs.Count - 1, rows.Count);
+        foreach (var row in rows) {
+            var html = await RenderAsync(rows, row);
+            Assert.IsFalse(html.Contains("Open original") || html.Contains(Handle) || html.Contains("forbidden"), $"row {row.RequestNumber}");
+        }
+    }
+
+    [TestMethod]
+    public void ItemLinks_RequireUniqueFixedHttpsFragmentRoutes() {
+        var key = $"{Guid.NewGuid():D}/read/book=";
+        foreach (var invalid in new[] {
+            "http://demo.example/#/library/", "javascript:alert(1)", "//demo.example/#/library/",
+            "https://user@demo.example/#/library/", "https://demo.example/?q=1#/library/",
+            "https://demo.example/library/", "https://demo.example/#//other.example/", Route + "../",
+            Route + "?token=1", Route + "%2f/", Route + "{handle}", Route.TrimEnd('/')
+        }) Assert.ThrowsException<FormatException>(() => Routes(key + invalid));
+        Assert.ThrowsException<FormatException>(() => Routes(key + Route, key + "https://other.example/#/library/"));
+    }
+
+    private static Dictionary<string, string> FinalRequest(string app) {
+        var mid = Guid.NewGuid().ToString("N");
+        return new() {
+            ["Type"] = "S7P-ProxyRequest", ["Status"] = "200", ["MID"] = mid, ["ParentId"] = mid,
+            ["ValidatedCallerAppId"] = app, ["UserAlias"] = new string('a', 64), ["CallerFeature"] = "read",
+            ["CallerItemKind"] = "book", ["CallerItemHandle"] = Handle
+        };
+    }
+
+    private static ItemLinks Routes(params string[] entries) => new(new ConfigurationBuilder()
+        .AddInMemoryCollection(entries.Select((value, index) =>
+            new KeyValuePair<string, string?>($"CompanionApp:ItemLinks:{index}", value))).Build());
+
+    private static async Task<IReadOnlyList<MultiRequestStatusItem>> PublishRequestsAsync(ItemLinks links, params string[] records) {
+        var path = Path.GetTempFileName();
+        try {
+            await File.WriteAllLinesAsync(path, records);
+            var clock = new PublicationClock();
+            var monitor = new EventHubMonitorStore(clock);
+            var catalog = new ProxyMetricsCatalog(clock);
+            using var reader = new EventHubReader(monitor, catalog,
+                Options.Create(new EventHubMonitorOptions { EventHubEnabled = false, LocalFilePath = path }),
+                NullLogger<EventHubReader>.Instance, itemLinks: links);
+            await reader.StartAsync(CancellationToken.None);
+            await reader.ExecuteTask!;
+            await reader.StopAsync(CancellationToken.None);
+            using var publisher = CreatePublisher(monitor, catalog, clock);
+            await StartAsync(publisher, clock);
+            await publisher.StopAsync(CancellationToken.None);
+            return publisher.GetSnapshot().Monitor.ToMonitorSnapshot().Requests;
+        } finally {
+            File.Delete(path);
+        }
+    }
+
+    private static async Task<string> RenderAsync(IReadOnlyList<MultiRequestStatusItem> items, MultiRequestStatusItem selected) {
+        await using var services = new ServiceCollection().AddLogging().BuildServiceProvider();
+        await using var renderer = new HtmlRenderer(services, NullLoggerFactory.Instance);
+        return await renderer.Dispatcher.InvokeAsync(async () => {
+            var view = await renderer.RenderComponentAsync<EventHubRequestStatus>(ParameterView.FromDictionary(new Dictionary<string, object?> {
+                [nameof(EventHubRequestStatus.Items)] = items, [nameof(EventHubRequestStatus.OpenRequest)] = selected
+            }));
+            return view.ToHtmlString();
+        });
+    }
+
     [TestMethod]
     public async Task Publication_FreezesRequestLifecycleAndNestedCollections() {
         var clock = new PublicationClock();

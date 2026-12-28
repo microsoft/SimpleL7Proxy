@@ -64,7 +64,7 @@ namespace SimpleL7Proxy.Events
     private static bool _localEventDebug;
     internal Guid? ExportCaller { get; set; }
     internal Guid? ExportSubject { get; set; }
-    internal (Guid App, bool AppOnly, string? UserAlias, string? Feature) ExportAttribution { get; set; }
+    internal (Guid App, bool AppOnly, string? UserAlias, string? Feature, (string Kind, string Handle)? Item) ExportAttribution { get; set; }
     internal string? ExportResponseModel { get; set; }
     internal string? ExportRoute { get; set; }
     internal string? ExportBackendKey { get; set; }

@@ -76,6 +76,7 @@ public sealed record ObservabilityMonitorSnapshot {
 /// <summary>Immutable enqueue, attempt and final fields for a captured request lifecycle.</summary>
 public sealed record ObservedRequestPhases {
     public string SevenPId { get; init; } = string.Empty;
+    internal RequestAttribution? Attribution { get; init; }
     public ImmutableArray<KeyValuePair<string, string>>? Enqueue { get; init; }
     public ImmutableArray<ImmutableArray<KeyValuePair<string, string>>> Attempts { get; init; } = [];
     public ImmutableArray<KeyValuePair<string, string>>? Final { get; init; }
@@ -83,6 +84,7 @@ public sealed record ObservedRequestPhases {
 
     internal static ObservedRequestPhases Capture(RequestPhaseView source) => new() {
         SevenPId = source.SevenPId,
+        Attribution = source.Attribution,
         Enqueue = source.Enqueue?.ToImmutableArray(),
         Attempts = source.Attempts.Select(attempt => attempt.ToImmutableArray()).ToImmutableArray(),
         Final = source.Final?.ToImmutableArray(),
@@ -91,6 +93,7 @@ public sealed record ObservedRequestPhases {
 
     internal RequestPhaseView ToPhaseView() => new() {
         SevenPId = SevenPId,
+        Attribution = Attribution,
         Enqueue = Enqueue is { } enqueue ? enqueue : null,
         Attempts = Attempts.Select(attempt => (IReadOnlyList<KeyValuePair<string, string>>)attempt).ToImmutableArray(),
         Final = Final is { } final ? final : null,

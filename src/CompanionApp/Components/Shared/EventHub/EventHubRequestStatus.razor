@@ -129,6 +129,23 @@
             <div class="eh-req-modal-status @GetStatusClass(SelectedItem)">@FormatStatus(SelectedItem) · @GetDurationDisplay(SelectedItem)</div>
             <button class="btn-close" type="button" aria-label="Close request detail" @onclick="CloseDetail"></button>
         </div>
+        @if (SelectedItem.Phases?.Attribution is { } attribution)
+        {
+            <div class="d-flex flex-wrap align-items-center gap-2 px-3 py-2 small border-bottom">
+                @if (attribution.Feature is { } feature)
+                {
+                    <span class="text-break">Feature: <strong>@feature</strong></span>
+                }
+                @if (attribution.UserAlias is { } alias)
+                {
+                    <span class="text-break">User alias: <code>@alias</code></span>
+                }
+                @if (attribution.OriginalLink is { } link)
+                {
+                    <a class="ms-auto text-nowrap" href="@link" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Open original</a>
+                }
+            </div>
+        }
         <div class="eh-req-tabs">
             @foreach (var tab in PhaseTabs)
             {
@@ -756,11 +773,16 @@
             HoveredItem = null;
         }
 
-        if (SelectedItem is not null)
+        if (SelectedItem is { } selected && !Items.Contains(selected))
         {
-            SelectedItem = Items.FirstOrDefault(item => string.Equals(
-                GetRunningRequestKey(item), GetRunningRequestKey(SelectedItem), StringComparison.Ordinal))
-                ?? SelectedItem;
+            // The store keeps the row number through finalization. A bare MID can match a different caller.
+            var refreshed = Items.FirstOrDefault(item => item.RequestNumber == selected.RequestNumber
+                && item.Phases?.Attribution?.App == selected.Phases?.Attribution?.App
+                && string.Equals(GetRunningRequestKey(item), GetRunningRequestKey(selected), StringComparison.Ordinal));
+            if (refreshed is not null)
+                SelectedItem = refreshed;
+            else if (selected.Phases?.Attribution is not null)
+                CloseDetail();
         }
     }
 

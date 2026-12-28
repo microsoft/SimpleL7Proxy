@@ -84,6 +84,9 @@ public class ProxyConfig
     /// <summary>Approved caller application ID/feature pairs for reporting.</summary>
     [ConfigOption("Logging:EventFeatureLabels", Mode = ConfigMode.Cold)]
     public List<string> EventFeatureLabels { get; set; } = [];
+    /// <summary>Approved app-only caller application ID/feature/kind triples for opaque item references.</summary>
+    [ConfigOption("Logging:EventItemKinds", Mode = ConfigMode.Cold)]
+    public List<string> EventItemKinds { get; set; } = [];
     /// <summary>Exact comma-separated response spelling=canonical model pairs.</summary>
     [ConfigOption("Logging:EventResponseModelMap", Mode = ConfigMode.Cold)]
     public string EventResponseModelMap { get; set; } = "";
@@ -456,6 +459,7 @@ public class ProxyConfig
         clone.EventModelLabels = new List<string>(EventModelLabels);
         clone.EventEndUserAppIds = new List<string>(EventEndUserAppIds);
         clone.EventFeatureLabels = new List<string>(EventFeatureLabels);
+        clone.EventItemKinds = new List<string>(EventItemKinds);
         clone.DebugCallerAppIds = new List<string>(DebugCallerAppIds);
         clone.DependancyHeaders = new List<string>(DependancyHeaders);
         clone.DisallowedHeaders = new List<string>(DisallowedHeaders);

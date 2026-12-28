@@ -134,6 +134,7 @@ public static class ProxyHelperUtils
     {
         foreach (var header in headers)
         {
+            if (ProxyEvent.ExportPolicy.IsAttributionHeader(header.Key)) continue;
             var firstValue = header.Value.FirstOrDefault();
             var shouldRedact = firstValue is not null &&
                 (firstValue.StartsWith("Bearer", StringComparison.OrdinalIgnoreCase) ||

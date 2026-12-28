@@ -148,6 +148,20 @@ See [Event Hub setup](testing.md#event-hub-setup-for-eventhub-monitor-and-insigh
 - Keys must be application IDs; entries with any other key or an empty name are ignored and logged as a warning at startup.
 - IDs that share a name are grouped together. Names are read at startup; restart CompanionApp after changing them.
 
+### Original item links
+
+Open a request under **Request Status** in **EventHub Monitor** or **Insights** to see the proxy's user alias and feature when available. **Open original** is off by default. Use a trusted proxy event feed and [enable item export](../../docs/concepts/observability.md#link-a-request-to-the-original-item) only for apps that issue opaque, non-secret item handles.
+
+Set one `CompanionApp:ItemLinks` array entry per exact application ID, feature and kind, then restart CompanionApp. For example:
+
+```text
+CompanionApp__ItemLinks__0=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/read/book=https://demo.example/#/library/
+```
+
+Use a fixed HTTPS host and a fragment route ending in `/`. Simple path segments can contain ASCII letters, digits, `_` and `-`. Credentials, queries, placeholders and duplicate bindings are rejected. Companion appends only the 32 lowercase hex digits after the final slash; it never fetches the destination or sends a referrer.
+
+The final root event must carry the matching `ValidatedCallerAppId`, `CallerFeature`, `CallerItemKind` and `CallerItemHandle` together. A display name, a matching `MID` alone or an earlier phase cannot supply missing fields. Conflicting phases and legacy records do not produce links. **The destination app must authenticate the viewer and check access to the item.**
+
 ### Sign in for Azure workflows
 
 If your workflow accesses Azure, sign in locally before you start CompanionApp:

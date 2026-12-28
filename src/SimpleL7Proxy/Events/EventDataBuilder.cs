@@ -121,7 +121,8 @@ public class EventDataBuilder
         {
             foreach (var header in request.Headers.AllKeys)
             {
-                if (!string.Equals(header, "Authorization", StringComparison.OrdinalIgnoreCase) &&
+                if (!ProxyEvent.ExportPolicy.IsAttributionHeader(header) &&
+                    !string.Equals(header, "Authorization", StringComparison.OrdinalIgnoreCase) &&
                     request.Headers[header]?.TrimStart().StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) != true &&
                     (_options.LogAllRequestHeadersExcept == null || !_options.LogAllRequestHeadersExcept.Contains(header)))
                 {
@@ -135,7 +136,8 @@ public class EventDataBuilder
         {
             foreach (var header in responseHeaders.AllKeys)
             {
-                if (header != null && (_options.LogAllResponseHeadersExcept == null || !_options.LogAllResponseHeadersExcept.Contains(header)))
+                if (header != null && !ProxyEvent.ExportPolicy.IsAttributionHeader(header) &&
+                    (_options.LogAllResponseHeadersExcept == null || !_options.LogAllResponseHeadersExcept.Contains(header)))
                 {
                     eventData["Response-" + header] = responseHeaders[header] ?? "N/A";
                 }
@@ -145,6 +147,7 @@ public class EventDataBuilder
         {
             foreach (var header in _options.LogHeaders)
             {
+                if (ProxyEvent.ExportPolicy.IsAttributionHeader(header)) continue;
                 eventData["Response-" + header] = responseHeaders[header] ?? "N/A";
             }
         }

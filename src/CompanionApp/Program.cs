@@ -444,6 +444,7 @@ internal static partial class Program
         builder.Services.AddSingleton<EventHubMonitorStore>();
         builder.Services.AddSingleton(services => ApplicationNames.FromConfiguration(
             builder.Configuration, services.GetRequiredService<ILogger<ApplicationNames>>()));
+        builder.Services.AddSingleton(new ItemLinks(builder.Configuration));
 
         TokenomicsStartup.ConfigureServices(builder, replayOptions, uiOnly);
         builder.Services.AddSingleton<CompanionApp.Observability.ObservabilityDashboardStore>();

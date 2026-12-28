@@ -10,6 +10,7 @@ using CompanionApp.Tokenomics;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using SimpleL7Proxy.Events;
 
 namespace CompanionApp.Components.Shared;
 
@@ -25,6 +26,7 @@ public sealed class EventHubReader : BackgroundService
     private readonly EventHubMonitorOptions _options;
     private readonly ILogger<EventHubReader> _logger;
     private readonly TokenomicsEventReplay? _tokenomics;
+    private readonly ItemLinks? _itemLinks;
     private readonly DefaultAzureCredential? _credential;
     private readonly Dictionary<string, List<string>> _requestLifecycle = new(StringComparer.OrdinalIgnoreCase);
     // Per-request field capture keyed by S7P-ID: the enqueue, each backend attempt, and the final
@@ -60,6 +62,7 @@ public sealed class EventHubReader : BackgroundService
 
     private sealed class RequestPhaseRecord
     {
+        public RequestAttribution? Attribution { get; set; }
         public IReadOnlyDictionary<string, string>? Enqueue { get; set; }
         public List<IReadOnlyDictionary<string, string>> Attempts { get; } = new();
         public IReadOnlyDictionary<string, string>? Final { get; set; }
@@ -78,13 +81,15 @@ public sealed class EventHubReader : BackgroundService
         ProxyMetricsCatalog proxyMetricsCatalog,
         IOptions<EventHubMonitorOptions> options,
         ILogger<EventHubReader> logger,
-        TokenomicsEventReplay? tokenomics = null)
+        TokenomicsEventReplay? tokenomics = null,
+        ItemLinks? itemLinks = null)
     {
         _store = store;
         _proxyMetricsCatalog = proxyMetricsCatalog;
         _options = options.Value;
         _logger = logger;
         _tokenomics = tokenomics;
+        _itemLinks = itemLinks;
         
         try
         {
@@ -520,7 +525,7 @@ public sealed class EventHubReader : BackgroundService
             if (eventData.TryGetValue("Type", out var recordType)
                 && IsIncompleteRecord(eventData, recordType))
             {
-                AppendIncompleteRecord(raw);
+                AppendIncompleteRecord(DiagnosticRecord(raw, eventData));
             }
 
             if (ProcessEventData(eventData))
@@ -532,7 +537,7 @@ public sealed class EventHubReader : BackgroundService
                 skipped++;
                 if (_logSkippedRecords)
                 {
-                    _logger.LogInformation("Skipped record: {Record}", raw);
+                    _logger.LogInformation("Skipped record: {Record}", DiagnosticRecord(raw, eventData));
                 }
             }
         }
@@ -1066,6 +1071,24 @@ public sealed class EventHubReader : BackgroundService
         return string.Join(Environment.NewLine, steps);
     }
 
+    // Attribution comes from one projected root, never from display text, application names or a child MID.
+    private static RequestAttribution? ReadAttribution(IReadOnlyDictionary<string, string> fields) {
+        var alias = fields.GetValueOrDefault("UserAlias");
+        var feature = fields.GetValueOrDefault("CallerFeature");
+        if (alias is null && feature is null) return null;
+        var appId = fields.GetValueOrDefault("ValidatedCallerAppId");
+        var mid = fields.GetValueOrDefault("MID");
+        if (!Guid.TryParseExact(appId, "D", out var app) || app == Guid.Empty || app.ToString("D") != appId ||
+            !EventItemBinding.IsHandle(mid) || fields.GetValueOrDefault("ParentId") != mid ||
+            fields.ContainsKey("S7P-ID") || fields.ContainsKey("GUID") || fields.ContainsKey("UserID") ||
+            fields.ContainsKey("x-gw-session") || fields.ContainsKey("x-gw-end-user") || fields.ContainsKey("x-gw-feature") ||
+            (alias != null && (alias.Length != 64 || !alias.All(char.IsAsciiHexDigitLower))) ||
+            (feature != null && !EventItemBinding.IsFeature(feature)) ||
+            (fields["Type"] != "S7P-ProxyRequest" && (fields.ContainsKey("CallerItemKind") || fields.ContainsKey("CallerItemHandle"))))
+            return null;
+        return new(app, alias, feature, null);
+    }
+
     // Captures the raw field set for a request phase (enqueue / backend attempt / final proxy
     // response) keyed by the request's S7P-ID so the detail view can show the full lifecycle.
     private void TrackRequestPhase(IReadOnlyDictionary<string, string> eventData, RequestPhase phase)
@@ -1086,12 +1109,22 @@ public sealed class EventHubReader : BackgroundService
         switch (phase)
         {
             case RequestPhase.Enqueue:
+                record.Attribution = record.Enqueue is null ? ReadAttribution(eventData) : null;
                 record.Enqueue = snapshot;
                 break;
             case RequestPhase.Attempt:
                 record.Attempts.Add(snapshot);
                 break;
             case RequestPhase.Final:
+                var attribution = ReadAttribution(eventData);
+                // Projected backend attempts have distinct MIDs. A merged attempt indicates a legacy or ambiguous group.
+                if (record.Attempts.Count != 0 || (record.Enqueue != null && record.Attribution != attribution))
+                    attribution = null;
+                if (attribution != null && eventData["Type"] == "S7P-ProxyRequest" &&
+                    _itemLinks?.Resolve(attribution.App, attribution.Feature,
+                        eventData.GetValueOrDefault("CallerItemKind"), eventData.GetValueOrDefault("CallerItemHandle")) is { } link)
+                    attribution = attribution with { OriginalLink = link };
+                record.Attribution = attribution;
                 record.Final = snapshot;
                 break;
         }
@@ -1137,6 +1170,7 @@ public sealed class EventHubReader : BackgroundService
         return new EventHub.RequestPhaseView
         {
             SevenPId = key,
+            Attribution = record.Attribution,
             Enqueue = record.Enqueue is { } enqueue ? ToOrderedFields(enqueue) : null,
         };
     }
@@ -1189,7 +1223,7 @@ public sealed class EventHubReader : BackgroundService
         return string.Join(
             Environment.NewLine,
             fields
-                .Where(pair => !string.IsNullOrWhiteSpace(pair.Value))
+                .Where(IsDetailField)
                 .OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
                 .Select(pair => $"{pair.Key}: {pair.Value}"));
     }
@@ -1229,6 +1263,7 @@ public sealed class EventHubReader : BackgroundService
         return new EventHub.RequestPhaseView
         {
             SevenPId = key ?? string.Empty,
+            Attribution = record?.Attribution,
             Enqueue = record?.Enqueue is { } enqueue ? ToOrderedFields(enqueue) : null,
             Attempts = attempts,
             Final = ToOrderedFields(final),
@@ -1239,7 +1274,7 @@ public sealed class EventHubReader : BackgroundService
     private static IReadOnlyList<KeyValuePair<string, string>> ToOrderedFields(IReadOnlyDictionary<string, string> fields)
     {
         return fields
-            .Where(pair => !string.IsNullOrWhiteSpace(pair.Value))
+            .Where(IsDetailField)
             .OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
             .ToList();
     }
@@ -1409,6 +1444,19 @@ public sealed class EventHubReader : BackgroundService
         return null;
     }
 
+    private static readonly HashSet<string> AttributionFields = new(StringComparer.OrdinalIgnoreCase) {
+        "UserAlias", "CallerFeature", "CallerItemKind", "CallerItemHandle", "x-gw-session", "x-gw-end-user", "x-gw-feature"
+    };
+    private static readonly HashSet<string> BindingFields = new(AttributionFields, StringComparer.OrdinalIgnoreCase) {
+        "Type", "MID", "ParentId", "ValidatedCallerAppId"
+    };
+
+    private static bool IsDetailField(KeyValuePair<string, string> pair) =>
+        !AttributionFields.Contains(pair.Key) && !string.IsNullOrWhiteSpace(pair.Value);
+
+    private static string DiagnosticRecord(string raw, Dictionary<string, string> fields) =>
+        AttributionFields.Any(fields.ContainsKey) ? JsonSerializer.Serialize(fields.Where(IsDetailField).ToDictionary()) : raw;
+
     private static Dictionary<string, string> ParseEventData(string eventBody, out bool isTokenomicsEvent)
     {
         using var document = JsonDocument.Parse(NormalizeJsonRecord(eventBody));
@@ -1429,9 +1477,15 @@ public sealed class EventHubReader : BackgroundService
         }
 
         var eventData = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var ambiguous = false;
         foreach (var property in document.RootElement.EnumerateObject())
         {
-            eventData[property.Name] = property.Value.ValueKind switch
+            // The legacy dictionary flattens JSON types and is last-write-wins. Neither is safe for attribution.
+            var name = property.Name;
+            if (BindingFields.TryGetValue(name, out var canonical) &&
+                (canonical != name || property.Value.ValueKind != JsonValueKind.String || eventData.ContainsKey(name)))
+                ambiguous = true;
+            eventData[name] = property.Value.ValueKind switch
             {
                 JsonValueKind.String => property.Value.GetString() ?? string.Empty,
                 JsonValueKind.Number => property.Value.GetRawText(),
@@ -1442,6 +1496,11 @@ public sealed class EventHubReader : BackgroundService
             };
         }
 
+        if (ambiguous) {
+            // Keep the keys so diagnostic output still knows not to use the raw record.
+            foreach (var key in AttributionFields)
+                if (eventData.ContainsKey(key)) eventData[key] = string.Empty;
+        }
         return eventData;
     }
 
@@ -1755,7 +1814,7 @@ public sealed class EventHubReader : BackgroundService
         lines.Add("EventData:");
         foreach (var pair in eventData.OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase))
         {
-            if (!string.IsNullOrWhiteSpace(pair.Value))
+            if (IsDetailField(pair))
             {
                 lines.Add($"{pair.Key}: {pair.Value}");
             }
